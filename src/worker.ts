@@ -2,6 +2,8 @@ import { config } from "./config";
 import { salesAll, salesItemsAll, salesStatusHistoriesAll } from "./saipos/dataApi";
 import { upsertOrdersRaw, upsertSaleStatusHistory, upsertSaleType } from "./db";
 import { fmtUtc, sleep, trimOrEmpty } from "./utils/common";
+import { clearHeartbeat, heartbeat } from "./heartbeatDb";
+import { shortError } from "./heartbeat";
 
 
 /**
@@ -29,6 +31,8 @@ const SALE_TYPE_FALLBACK_NAME: Record<number, string> = {
 
 export async function runWorkerForever(): Promise<void> {
   console.log("🚀 Worker (Data API ingest) iniciado.");
+
+  if (config.workerMode !== "ingest") await clearHeartbeat("sales");
 
   while (true) {
     try {
@@ -202,9 +206,12 @@ export async function runWorkerForever(): Promise<void> {
 
       console.log(`✅ orders_raw upserted=${upserted}`);
 
+      await heartbeat("sales", { ok: true });
+
       await sleep(config.pollIntervalMs);
     } catch (e: any) {
       console.error("❌ Worker error:", e?.message || e);
+      await heartbeat("sales", { ok: false, error: shortError(e) });
       await sleep(3000);
     }
   }
