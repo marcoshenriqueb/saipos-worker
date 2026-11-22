@@ -12,8 +12,10 @@
 --
 -- CONTRACT: the Mise app health route (`GET /api/health`, check `espelho`) reads
 -- loop, last_success_at and last_attempt_at through SAIPOS_DATABASE_URL (role
--- `mise`). Do not rename. The Mise integration test carries a COPY of this DDL
--- (mise repo: lib/__tests__/saude-espelho.integration.test.ts) — change both.
+-- `mise`). Do not rename. The Mise repo keeps a VERBATIM copy of this file at
+-- lib/__tests__/fixtures/saipos-worker-0016_worker_heartbeats.sql (its integration
+-- test applies it and, with SAIPOS_WORKER_DIR set, compares it byte for byte with
+-- this one) — change both.
 
 create table if not exists worker_heartbeats (
   loop text primary key,                  -- 'sales' | 'financial'
