@@ -84,6 +84,31 @@ test("(d) financial ONE pass failing → poll interval (NOT 3 s), heartbeat not 
   assert.deepEqual(r.recorded[0], { ok: false, error: "date: DATA API HTTP 504" });
 });
 
+for (const [name, failDate, failUpd, error] of [
+  ["(d2) financial SECOND pass (updated_at) failing", false, true, "updated_at: boom"],
+  ["(d3) financial BOTH passes failing", true, true, "date: boom; updated_at: boom"],
+] as const) {
+  test(`${name} → poll interval (NOT 3 s), heartbeat not ok`, async () => {
+    const r = rig(2);
+    const ran: string[] = [];
+    await runPollLoop({
+      ...financialLoopOptions({
+        ...r.common,
+        isIngest: () => true,
+        passes: () => [
+          { col: "date", run: async () => { ran.push("date"); if (failDate) throw new Error("boom"); } },
+          { col: "updated_at", run: async () => { ran.push("updated_at"); if (failUpd) throw new Error("boom"); } },
+        ],
+      }),
+      log: () => undefined,
+      keepGoing: r.common.keepGoing,
+    });
+    assert.deepEqual(ran, ["date", "updated_at", "date", "updated_at"]);
+    assert.deepEqual(r.sleeps, [POLL, POLL]);
+    assert.deepEqual(r.recorded, [{ ok: false, error }, { ok: false, error }]);
+  });
+}
+
 test("(e) financial cycle function itself throwing → 3 s (outer catch, as on main)", async () => {
   const r = rig(2);
   let i = 0;

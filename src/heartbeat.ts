@@ -15,6 +15,9 @@
  *     still reads as a successful poll;
  *   • the normalizers (orders_raw → orders, financial_transactions_raw → financial_transactions)
  *     are not watched: a stuck normalizer with a healthy poll reads as healthy.
+ *   • the INGESTION pool (src/db.ts, unchanged from main) has the same exposure the heartbeat
+ *     writer now guards against: a socket error on a checked-out ingestion client has no 'error'
+ *     listener and can crash the process — out of scope here.
  */
 
 export type HeartbeatLoop = "sales" | "financial";

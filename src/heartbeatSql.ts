@@ -54,21 +54,39 @@ const FAILURE_SQL = `
     last_error = excluded.last_error,
     last_error_at = excluded.last_error_at`;
 
-export function makeHeartbeatWriter(pool: Pool): HeartbeatWriter {
+/**
+ * pg-pool removes its own 'error' listener from a client while it is checked out. A socket failure
+ * in that window (e.g. ECONNRESET with no ErrorResponse) would emit 'error' with no listener → an
+ * uncaught exception → the process exits, taking both polling loops. So the writer listens for
+ * 'error' for exactly as long as it holds the client: the event fails the write at once (every query
+ * races against it, so a hung query does not wait for the timeouts), the listener is removed before
+ * release, and the client is destroyed (release(true)), never returned to the pool.
+ */
+export function makeHeartbeatWriter(pool: Pick<Pool, "connect">): HeartbeatWriter {
   return async (loop: HeartbeatLoop, outcome: HeartbeatOutcome) => {
     const client = await pool.connect();
     let failed = false;
+    let fail!: (e: unknown) => void;
+    const broken = new Promise<never>((_, reject) => (fail = reject));
+    broken.catch(() => undefined); // never an unhandled rejection
+    const onErr = (e: unknown) => {
+      failed = true;
+      fail(e);
+    };
+    client.on("error", onErr);
+    const q = (text: string, values?: unknown[]) => Promise.race([client.query(text, values), broken]);
     try {
-      await client.query("begin");
-      await client.query(`set local lock_timeout = '${HEARTBEAT_LOCK_TIMEOUT_MS}ms'`);
-      await client.query(`set local statement_timeout = '${HEARTBEAT_STATEMENT_TIMEOUT_MS}ms'`);
-      if (outcome.ok) await client.query(SUCCESS_SQL, [loop]);
-      else await client.query(FAILURE_SQL, [loop, outcome.error]);
-      await client.query("commit");
+      await q("begin");
+      await q(`set local lock_timeout = '${HEARTBEAT_LOCK_TIMEOUT_MS}ms'`);
+      await q(`set local statement_timeout = '${HEARTBEAT_STATEMENT_TIMEOUT_MS}ms'`);
+      if (outcome.ok) await q(SUCCESS_SQL, [loop]);
+      else await q(FAILURE_SQL, [loop, outcome.error]);
+      await q("commit");
     } catch (e) {
       failed = true;
       throw e;
     } finally {
+      client.removeListener("error", onErr);
       // On any error the connection is DESTROYED, not returned: no half-open transaction is reused.
       client.release(failed ? true : undefined);
     }
