@@ -252,9 +252,10 @@ export async function financialTransactionsAll(params: {
   p_limit?: number;
   maxPages?: number;
   /**
-   * Default true (regular ingest passes: null == no rows, as before d0e8cf4;
-   * passes never tombstone). The deletion sweep passes false and decides
-   * itself whether null is an empty window.
+   * Default true (regular ingest passes: a null page == no more rows, on the
+   * first page or after full pages; passes never tombstone). The deletion
+   * sweep passes false: null on any page throws and the sweep decides itself
+   * whether null is an empty window (a truncated read there could delete data).
    */
   nullAsEmpty?: boolean;
 }): Promise<any[]> {
@@ -282,7 +283,7 @@ export async function financialTransactionsAll(params: {
         p_limit: pageLimit,
         p_offset: offset,
       }),
-    { limit, maxPages, nullFirstPageAsEmpty: params.nullAsEmpty ?? true }
+    { limit, maxPages, nullPageAsEnd: params.nullAsEmpty ?? true }
   );
 
   return rows;

@@ -56,13 +56,42 @@ test("null is a NullResponseError (an IncompleteReadError); objects/strings are 
   assert.throws(() => extractRowsStrict("x"), (e: any) => !(e instanceof NullResponseError));
 });
 
-test("paginateStrict nullFirstPageAsEmpty: null first page = empty; null mid-read and objects still fail", async () => {
-  const r = await paginateStrict(async () => null, { limit: 3, maxPages: 5, nullFirstPageAsEmpty: true });
+test("paginateStrict nullPageAsEnd: null first page = empty; objects still fail; without the option null always throws", async () => {
+  const r = await paginateStrict(async () => null, { limit: 3, maxPages: 5, nullPageAsEnd: true });
   assert.equal(r.rows.length, 0);
   await assert.rejects(paginateStrict(async () => null, { limit: 3, maxPages: 5 }), NullResponseError);
-  await assert.rejects(
-    paginateStrict(async (o) => (o === 0 ? rows(3) : null), { limit: 3, maxPages: 5, nullFirstPageAsEmpty: true }),
-    IncompleteReadError
-  );
-  await assert.rejects(paginateStrict(async () => ({}), { limit: 3, maxPages: 5, nullFirstPageAsEmpty: true }), IncompleteReadError);
+  await assert.rejects(paginateStrict(async () => ({}), { limit: 3, maxPages: 5, nullPageAsEnd: true }), IncompleteReadError);
+});
+
+// The exact-multiple boundary (live bug: a window with exactly 300 rows → page 1 answers null → the
+// whole updated_at pass failed for hours). Page size 300 as in production.
+const P = 300;
+const fullThenNull = (fullPages: number, tail: unknown = null) => async (offset: number, limit: number) =>
+  offset / limit < fullPages ? rows(limit, offset) : tail;
+
+test("ingest passes: exactly 300 rows then null → 300 rows, success", async () => {
+  const r = await paginateStrict(fullThenNull(1), { limit: P, maxPages: 100, nullPageAsEnd: true });
+  assert.equal(r.rows.length, 300);
+  assert.equal(r.pages, 2);
+  assert.deepEqual(r.rows.map((x) => x.id), Array.from({ length: 300 }, (_, i) => i));
+});
+
+test("ingest passes: exactly 600 rows then null → 600 rows, success", async () => {
+  const r = await paginateStrict(fullThenNull(2), { limit: P, maxPages: 100, nullPageAsEnd: true });
+  assert.equal(r.rows.length, 600);
+  assert.equal(new Set(r.rows.map((x) => x.id)).size, 600);
+});
+
+test("ingest passes: 300 rows then a non-null NON-ARRAY page → still throws", async () => {
+  for (const bad of [{}, { message: "oops" }, "text", 42]) {
+    await assert.rejects(
+      paginateStrict(fullThenNull(1, bad), { limit: P, maxPages: 100, nullPageAsEnd: true }),
+      (e: any) => e instanceof IncompleteReadError && !(e instanceof NullResponseError)
+    );
+  }
+});
+
+test("sweep mode (nullAsEmpty: false → no nullPageAsEnd): 300 rows then null → throws (unchanged)", async () => {
+  await assert.rejects(paginateStrict(fullThenNull(1), { limit: P, maxPages: 100 }), NullResponseError);
+  await assert.rejects(paginateStrict(fullThenNull(1), { limit: P, maxPages: 100, nullPageAsEnd: false }), NullResponseError);
 });

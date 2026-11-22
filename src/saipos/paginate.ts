@@ -54,8 +54,17 @@ export async function paginateStrict(
   opts: {
     limit: number;
     maxPages: number;
-    /** A `null` FIRST page counts as an empty read (regular ingest passes). Later/other non-arrays still throw. */
-    nullFirstPageAsEmpty?: boolean;
+    /**
+     * Regular ingest passes: the API answers `null` for an EMPTY page, so a `null` page ends the read
+     * successfully — on the first page (no rows) AND after one or more full pages (the window held an
+     * exact multiple of `limit`, e.g. 300 rows → page 1 is `null`; before this, that whole pass failed
+     * for as long as the count stayed there). Any other non-array still throws.
+     *
+     * The deletion sweep must NOT set this (it passes `nullAsEmpty: false` → undefined here): a
+     * truncated read there can tombstone rows, so for it `null` on ANY page still throws and the
+     * sweep decides itself (readWindow) whether a null window is really empty.
+     */
+    nullPageAsEnd?: boolean;
   }
 ): Promise<{ rows: any[]; pages: number }> {
   const { limit, maxPages } = opts;
@@ -64,7 +73,8 @@ export async function paginateStrict(
   const out: any[] = [];
   for (let page = 0; page < maxPages; page++) {
     const raw = await fetchPage(page * limit, limit);
-    if (page === 0 && raw === null && opts.nullFirstPageAsEmpty) return { rows: [], pages: 1 };
+    // Only reachable on page 0 or after FULL pages (a short page has already ended the read).
+    if (raw === null && opts.nullPageAsEnd) return { rows: out, pages: page + 1 };
     const rows = extractRowsStrict(raw);
     out.push(...rows);
     if (rows.length < limit) return { rows: out, pages: page + 1 };
