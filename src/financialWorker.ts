@@ -3,8 +3,8 @@ import { upsertFinancialTransactionRaw } from "./db";
 import { financialTransactionsAll } from "./saipos/dataApi";
 import { fmtUtc, sleep } from "./utils/common";
 import { heartbeat } from "./heartbeatDb";
-import { runPasses, shortError } from "./heartbeat";
 import { runPollLoop } from "./pollLoop";
+import { financialLoopOptions } from "./loopWiring";
 
 const FINANCIAL_MAX_WINDOW_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -92,21 +92,22 @@ async function ingestPass(dateColumn: string, start: Date, end: Date): Promise<v
 export async function runFinancialWorkerForever(): Promise<void> {
   console.log("💰 Financial worker (Data API ingest) iniciado.");
 
-  await runPollLoop({
-    isIngest: () => config.financialWorkerMode === "ingest",
-    cycle: financialCycle,
-    record: (outcome) => heartbeat("financial", outcome),
-    sleep,
-    pollMs: config.pollIntervalMs,
-    errorPrefix: "❌ Financial worker error:",
-  });
+  await runPollLoop(
+    financialLoopOptions({
+      isIngest: () => config.financialWorkerMode === "ingest",
+      passes: financialPasses,
+      record: (outcome) => heartbeat("financial", outcome),
+      sleep,
+      pollMs: config.pollIntervalMs,
+    })
+  );
 }
 
 /**
- * One financial cycle: two isolated passes. Each pass is isolated (one failing, e.g. a 504, does not
- * stop the other), but the cycle counts as a success for the heartbeat only when BOTH passed.
+ * The two passes of one financial cycle (windows computed per cycle, as on main). Each pass is
+ * isolated; the wiring (src/loopWiring.ts) runs them in order and decides wait and heartbeat.
  */
-async function financialCycle() {
+function financialPasses(): Array<{ col: string; run: () => Promise<void> }> {
   // Pass `date` — janela operacional (passado recente + futuro próximo).
   // Pega boletos/impostos/recorrências que VENCEM na janela mesmo que
   // tenham sido criados meses atrás (updated_at antigo).
@@ -122,11 +123,8 @@ async function financialCycle() {
     config.financialIngest.lookbackHours
   );
 
-  return runPasses(
-    [
-      { col: "date", run: () => ingestPass("date", dateWin.start, dateWin.end) },
-      { col: "updated_at", run: () => ingestPass("updated_at", updWin.start, updWin.end) },
-    ],
-    (col, e) => console.error(`❌ Financial worker pass ${col} error:`, shortError(e))
-  );
+  return [
+    { col: "date", run: () => ingestPass("date", dateWin.start, dateWin.end) },
+    { col: "updated_at", run: () => ingestPass("updated_at", updWin.start, updWin.end) },
+  ];
 }

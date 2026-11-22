@@ -3,8 +3,8 @@ import { salesAll, salesItemsAll, salesStatusHistoriesAll } from "./saipos/dataA
 import { upsertOrdersRaw, upsertSaleStatusHistory, upsertSaleType } from "./db";
 import { fmtUtc, sleep, trimOrEmpty } from "./utils/common";
 import { heartbeat } from "./heartbeatDb";
-import { observeCycle, shortError } from "./heartbeat";
 import { runPollLoop } from "./pollLoop";
+import { salesLoopOptions } from "./loopWiring";
 
 
 /**
@@ -200,12 +200,13 @@ async function salesCycle(): Promise<void> {
 export async function runWorkerForever(): Promise<void> {
   console.log("🚀 Worker (Data API ingest) iniciado.");
 
-  await runPollLoop({
-    isIngest: () => config.workerMode === "ingest",
-    cycle: () => observeCycle(salesCycle, (e) => console.error("❌ Worker error:", shortError(e))),
-    record: (outcome) => heartbeat("sales", outcome),
-    sleep,
-    pollMs: config.pollIntervalMs,
-    errorPrefix: "❌ Worker error:",
-  });
+  await runPollLoop(
+    salesLoopOptions({
+      isIngest: () => config.workerMode === "ingest",
+      body: salesCycle,
+      record: (outcome) => heartbeat("sales", outcome),
+      sleep,
+      pollMs: config.pollIntervalMs,
+    })
+  );
 }

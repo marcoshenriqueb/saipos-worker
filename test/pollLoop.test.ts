@@ -14,6 +14,7 @@ function harness(cycles: Array<() => Promise<HeartbeatOutcome>>, opts: { ingest?
     record: async (o) => void recorded.push(o),
     sleep: async (ms) => void sleeps.push(ms),
     pollMs: 60000,
+    waitAfter: (o) => (o.ok ? 60000 : 3000),
     errorPrefix: "❌ Worker error:",
     log: (...a) => void logs.push(a),
     keepGoing: () => i < cycles.length,
@@ -53,6 +54,7 @@ test("a throwing record or sleep does not end the loop", async () => {
     record: async () => { throw new Error("record down"); },
     sleep: async (ms) => { sleepCalls++; sleeps.push(ms); if (sleepCalls === 1) throw new Error("sleep down"); },
     pollMs: 60000,
+    waitAfter: () => 60000,
     errorPrefix: "x",
     log: () => { throw new Error("log down too"); },
     keepGoing: () => i < 2,
@@ -60,7 +62,7 @@ test("a throwing record or sleep does not end the loop", async () => {
   assert.equal(i, 2);
 });
 
-test("failed cycle outcome → recorded, short sleep; ok → poll interval", async () => {
+test("waitAfter decides the wait after a completed cycle (generic loop)", async () => {
   const h = harness([async () => ({ ok: false, error: "date: 504" }), async () => ({ ok: true })]);
   await h.run;
   assert.deepEqual(h.recorded, [{ ok: false, error: "date: 504" }, { ok: true }]);
@@ -78,6 +80,7 @@ test("idle mode: no cycle, no heartbeat, sleeps the poll interval", async () => 
     record: async (o) => void recorded.push(o),
     sleep: async (ms) => void sleeps.push(ms),
     pollMs: 60000,
+    waitAfter: () => 60000,
     errorPrefix: "x",
     keepGoing: () => checks++ < 2,
   });
