@@ -2,8 +2,8 @@ import { config } from "./config";
 import { upsertFinancialTransactionRaw } from "./db";
 import { financialTransactionsAll } from "./saipos/dataApi";
 import { fmtUtc, sleep } from "./utils/common";
-import { clearHeartbeat, heartbeat } from "./heartbeatDb";
-import { shortError } from "./heartbeat";
+import { heartbeat } from "./heartbeatDb";
+import { runPasses, shortError } from "./heartbeat";
 
 const FINANCIAL_MAX_WINDOW_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -91,8 +91,6 @@ async function ingestPass(dateColumn: string, start: Date, end: Date): Promise<v
 export async function runFinancialWorkerForever(): Promise<void> {
   console.log("💰 Financial worker (Data API ingest) iniciado.");
 
-  if (config.financialWorkerMode !== "ingest") await clearHeartbeat("financial");
-
   while (true) {
     try {
       if (config.financialWorkerMode !== "ingest") {
@@ -117,23 +115,14 @@ export async function runFinancialWorkerForever(): Promise<void> {
 
       // Cada pass é isolado: falha em um (ex: 504) não impede o outro.
       // O ciclo só conta como sucesso no heartbeat se os DOIS passes passaram.
-      const passErrors: string[] = [];
-      for (const pass of [
-        { col: "date", win: dateWin },
-        { col: "updated_at", win: updWin },
-      ]) {
-        try {
-          await ingestPass(pass.col, pass.win.start, pass.win.end);
-        } catch (e: any) {
-          console.error(`❌ Financial worker pass ${pass.col} error:`, e?.message || e);
-          passErrors.push(`${pass.col}: ${shortError(e)}`);
-        }
-      }
-
-      await heartbeat(
-        "financial",
-        passErrors.length === 0 ? { ok: true } : { ok: false, error: shortError(passErrors.join("; ")) }
+      const outcome = await runPasses(
+        [
+          { col: "date", run: () => ingestPass("date", dateWin.start, dateWin.end) },
+          { col: "updated_at", run: () => ingestPass("updated_at", updWin.start, updWin.end) },
+        ],
+        (col, e) => console.error(`❌ Financial worker pass ${col} error:`, e?.message || e)
       );
+      await heartbeat("financial", outcome);
 
       await sleep(config.pollIntervalMs);
     } catch (e: any) {

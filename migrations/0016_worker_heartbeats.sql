@@ -6,11 +6,14 @@
 -- max(received_at) over the *_raw tables, which bloat heavily.
 --
 -- A loop that is configured idle (WORKER_MODE / FINANCIAL_WORKER_MODE != ingest)
--- deletes its row on start: a disabled loop is not watched.
+-- writes nothing. The Mise app expects BOTH loops: an idle loop reads as late.
+-- Known limits (see src/heartbeat.ts): an HTTP 200 with a non-array body counts as
+-- an empty successful sales poll; the normalizers are not watched.
 --
 -- CONTRACT: the Mise app health route (`GET /api/health`, check `espelho`) reads
 -- loop, last_success_at and last_attempt_at through SAIPOS_DATABASE_URL (role
--- `mise`). Do not rename.
+-- `mise`). Do not rename. The Mise integration test carries a COPY of this DDL
+-- (mise repo: lib/__tests__/saude-espelho.integration.test.ts) — change both.
 
 create table if not exists worker_heartbeats (
   loop text primary key,                  -- 'sales' | 'financial'

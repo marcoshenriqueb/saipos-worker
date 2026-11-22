@@ -4,8 +4,11 @@ import {
   HEARTBEAT_ERROR_MAX,
   HeartbeatLoop,
   HeartbeatOutcome,
+  cycleOutcome,
   makeFailureLogger,
+  observeCycle,
   recordHeartbeat,
+  runPasses,
   shortError,
 } from "../src/heartbeat";
 
@@ -95,10 +98,77 @@ test("shortError collapses whitespace and truncates", () => {
 test("failure logger prints once per distinct message per loop", () => {
   const lines: string[] = [];
   const log = makeFailureLogger((m) => lines.push(m));
-  log("sales", "missing table");
-  log("sales", "missing table");
-  log("financial", "missing table");
-  log("sales", "timeout");
-  log("sales", "timeout");
+  log.failure("sales", "missing table");
+  log.failure("sales", "missing table");
+  log.failure("financial", "missing table");
+  log.failure("sales", "timeout");
+  log.failure("sales", "timeout");
   assert.equal(lines.length, 3);
+});
+
+test("failure logger: after a successful write the same failure is logged again", () => {
+  const lines: string[] = [];
+  const log = makeFailureLogger((m) => lines.push(m));
+  log.failure("sales", "lock timeout");
+  log.failure("sales", "lock timeout");
+  log.success("sales");
+  log.failure("sales", "lock timeout");
+  log.success("financial"); // other loop does not reset sales
+  log.failure("sales", "lock timeout");
+  assert.equal(lines.length, 2);
+});
+
+test("recordHeartbeat reports a successful write (so the logger can reset)", async () => {
+  const ok: HeartbeatLoop[] = [];
+  const c = collector();
+  await recordHeartbeat({ write: async () => undefined, onFailure: c.onFailure, onSuccess: (l) => ok.push(l) }, "sales", { ok: true });
+  await recordHeartbeat(
+    { write: async () => { throw new Error("x"); }, onFailure: c.onFailure, onSuccess: (l) => ok.push(l) },
+    "sales",
+    { ok: true }
+  );
+  assert.deepEqual(ok, ["sales"]);
+});
+
+test("cycleOutcome: no error → ok; any error → not ok, joined and short", () => {
+  assert.deepEqual(cycleOutcome([]), { ok: true });
+  assert.deepEqual(cycleOutcome(["date: DATA API HTTP 504"]), { ok: false, error: "date: DATA API HTTP 504" });
+  assert.deepEqual(cycleOutcome(["date: a", "updated_at: b"]), { ok: false, error: "date: a; updated_at: b" });
+  const long = cycleOutcome(["x".repeat(1000)]);
+  assert.equal(long.ok, false);
+  assert.equal((long as any).error.length, HEARTBEAT_ERROR_MAX);
+});
+
+test("sales: observeCycle — thrown error → not ok (and reported); a cycle with zero rows → ok", async () => {
+  const seen: unknown[] = [];
+  const failed = await observeCycle(async () => { throw new Error("DATA API HTTP 500"); }, (e) => seen.push(e));
+  assert.deepEqual(failed, { ok: false, error: "DATA API HTTP 500" });
+  assert.equal(seen.length, 1);
+  let upserts = 0;
+  const empty = await observeCycle(async () => {
+    const sales: unknown[] = [];
+    for (const _ of sales) upserts++;
+  }, (e) => seen.push(e));
+  assert.deepEqual(empty, { ok: true });
+  assert.equal(upserts, 0);
+  assert.equal(seen.length, 1);
+});
+
+test("financial: runPasses — both passes ok → ok; one failing → not ok, the other still runs", async () => {
+  const ran: string[] = [];
+  const pass = (col: string, fail?: string) => ({
+    col,
+    run: async () => {
+      ran.push(col);
+      if (fail) throw new Error(fail);
+    },
+  });
+  const quiet = () => undefined;
+  assert.deepEqual(await runPasses([pass("date"), pass("updated_at")], quiet), { ok: true });
+  ran.length = 0;
+  const one = await runPasses([pass("date", "DATA API HTTP 504"), pass("updated_at")], quiet);
+  assert.deepEqual(one, { ok: false, error: "date: DATA API HTTP 504" });
+  assert.deepEqual(ran, ["date", "updated_at"]);
+  const both = await runPasses([pass("date", "a"), pass("updated_at", "b")], quiet);
+  assert.deepEqual(both, { ok: false, error: "date: a; updated_at: b" });
 });
