@@ -4,6 +4,7 @@ import { financialTransactionsAll } from "./saipos/dataApi";
 import { fmtUtc, sleep } from "./utils/common";
 import { heartbeat } from "./heartbeatDb";
 import { runPasses, shortError } from "./heartbeat";
+import { runPollLoop } from "./pollLoop";
 
 const FINANCIAL_MAX_WINDOW_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -91,44 +92,41 @@ async function ingestPass(dateColumn: string, start: Date, end: Date): Promise<v
 export async function runFinancialWorkerForever(): Promise<void> {
   console.log("💰 Financial worker (Data API ingest) iniciado.");
 
-  while (true) {
-    try {
-      if (config.financialWorkerMode !== "ingest") {
-        await sleep(config.pollIntervalMs);
-        continue;
-      }
+  await runPollLoop({
+    isIngest: () => config.financialWorkerMode === "ingest",
+    cycle: financialCycle,
+    record: (outcome) => heartbeat("financial", outcome),
+    sleep,
+    pollMs: config.pollIntervalMs,
+    errorPrefix: "❌ Financial worker error:",
+  });
+}
 
-      // Pass `date` — janela operacional (passado recente + futuro próximo).
-      // Pega boletos/impostos/recorrências que VENCEM na janela mesmo que
-      // tenham sido criados meses atrás (updated_at antigo).
-      const dateWin = computeDateWindow(
-        config.financialIngest.dateDaysBack,
-        config.financialIngest.dateDaysForward
-      );
+/**
+ * One financial cycle: two isolated passes. Each pass is isolated (one failing, e.g. a 504, does not
+ * stop the other), but the cycle counts as a success for the heartbeat only when BOTH passed.
+ */
+async function financialCycle() {
+  // Pass `date` — janela operacional (passado recente + futuro próximo).
+  // Pega boletos/impostos/recorrências que VENCEM na janela mesmo que
+  // tenham sido criados meses atrás (updated_at antigo).
+  const dateWin = computeDateWindow(
+    config.financialIngest.dateDaysBack,
+    config.financialIngest.dateDaysForward
+  );
 
-      // Pass `updated_at` — edições e lançamentos recém-criados, inclusive
-      // recorrências com `date` distante (fora da janela do pass `date`).
-      const updWin = computeUpdatedAtWindow(
-        config.financialIngest.daysBack,
-        config.financialIngest.lookbackHours
-      );
+  // Pass `updated_at` — edições e lançamentos recém-criados, inclusive
+  // recorrências com `date` distante (fora da janela do pass `date`).
+  const updWin = computeUpdatedAtWindow(
+    config.financialIngest.daysBack,
+    config.financialIngest.lookbackHours
+  );
 
-      // Cada pass é isolado: falha em um (ex: 504) não impede o outro.
-      // O ciclo só conta como sucesso no heartbeat se os DOIS passes passaram.
-      const outcome = await runPasses(
-        [
-          { col: "date", run: () => ingestPass("date", dateWin.start, dateWin.end) },
-          { col: "updated_at", run: () => ingestPass("updated_at", updWin.start, updWin.end) },
-        ],
-        (col, e) => console.error(`❌ Financial worker pass ${col} error:`, e?.message || e)
-      );
-      await heartbeat("financial", outcome);
-
-      await sleep(config.pollIntervalMs);
-    } catch (e: any) {
-      console.error("❌ Financial worker error:", e?.message || e);
-      await heartbeat("financial", { ok: false, error: shortError(e) });
-      await sleep(3000);
-    }
-  }
+  return runPasses(
+    [
+      { col: "date", run: () => ingestPass("date", dateWin.start, dateWin.end) },
+      { col: "updated_at", run: () => ingestPass("updated_at", updWin.start, updWin.end) },
+    ],
+    (col, e) => console.error(`❌ Financial worker pass ${col} error:`, shortError(e))
+  );
 }

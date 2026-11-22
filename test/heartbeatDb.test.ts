@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { Pool } from "pg";
 import {
   HEARTBEAT_LOCK_TIMEOUT_MS,
+  HEARTBEAT_POOL_OPTIONS,
+  makeHeartbeatPool,
   makeHeartbeatWriter,
 } from "../src/heartbeatSql";
 import { recordHeartbeat } from "../src/heartbeat";
@@ -16,7 +18,8 @@ const url = process.env.TEST_DATABASE_URL;
 const skip = url ? false : "TEST_DATABASE_URL not set";
 const MIGRATION = readFileSync(join(__dirname, "..", "migrations", "0016_worker_heartbeats.sql"), "utf8");
 
-let pool: Pool;
+let pool: Pool; // the heartbeat's OWN pool, built exactly as production builds it
+let ingestion: Pool; // stands in for the ingestion pool (src/db.ts)
 let admin: Pool;
 
 before(async () => {
@@ -24,10 +27,12 @@ before(async () => {
   admin = new Pool({ connectionString: url, max: 2 });
   await admin.query("drop table if exists worker_heartbeats");
   await admin.query(MIGRATION);
-  pool = new Pool({ connectionString: url, max: 3 });
+  pool = makeHeartbeatPool(url);
+  ingestion = new Pool({ connectionString: url, max: 2 });
 });
 after(async () => {
   await pool?.end();
+  await ingestion?.end();
   if (admin) {
     await admin.query("drop table if exists worker_heartbeats");
     await admin.end();
@@ -81,6 +86,27 @@ test("success upsert keeps last_error/last_error_at as history (deliberate)", { 
   assert.ok(r.last_success_at.getTime() >= errAt.getTime());
 });
 
+test("the heartbeat pool is bounded: 1 connection, connect/query/idle timeouts", () => {
+  assert.equal(HEARTBEAT_POOL_OPTIONS.max, 1);
+  assert.equal(HEARTBEAT_POOL_OPTIONS.connectionTimeoutMillis, 2000);
+  assert.ok(HEARTBEAT_POOL_OPTIONS.query_timeout > 0);
+  assert.ok(HEARTBEAT_POOL_OPTIONS.idleTimeoutMillis > 0);
+});
+
+test("ingestion pool fully checked out → the heartbeat write still completes promptly", { skip }, async () => {
+  const write = makeHeartbeatWriter(pool);
+  const held = [await ingestion.connect(), await ingestion.connect()];
+  try {
+    assert.equal(ingestion.totalCount - ingestion.idleCount, 2);
+    const t0 = Date.now();
+    await write("sales", { ok: true });
+    assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`);
+    assert.ok((await row("sales")).last_success_at);
+  } finally {
+    for (const c of held) c.release();
+  }
+});
+
 test("a lock on worker_heartbeats never strands pool connections", { skip }, async () => {
   const write = makeHeartbeatWriter(pool);
   const locker = await admin.connect();
@@ -88,8 +114,8 @@ test("a lock on worker_heartbeats never strands pool connections", { skip }, asy
   await locker.query("lock table worker_heartbeats in access exclusive mode");
   const failures: string[] = [];
   try {
-    // more writes than the pool has connections (max 3)
-    const N = 6;
+    // more writes than the heartbeat pool has connections (max 1)
+    const N = 3;
     const t0 = Date.now();
     for (let i = 0; i < N; i++) {
       await recordHeartbeat({ write, onFailure: (_l, m) => failures.push(m), timeoutMs: 5000 }, "sales", { ok: true });
@@ -101,11 +127,14 @@ test("a lock on worker_heartbeats never strands pool connections", { skip }, asy
     // every connection is back: nothing checked out, nobody waiting
     assert.equal(pool.waitingCount, 0);
     assert.equal(pool.totalCount - pool.idleCount, 0);
-    // and a normal query still gets a connection promptly
+    // the heartbeat pool still hands out its connection promptly…
     const t1 = Date.now();
     const r = await pool.query("select 1 as one");
     assert.equal(r.rows[0].one, 1);
     assert.ok(Date.now() - t1 < 1000);
+    // …and the ingestion pool was never touched
+    assert.equal(ingestion.totalCount - ingestion.idleCount, 0);
+    assert.equal(ingestion.waitingCount, 0);
   } finally {
     await locker.query("rollback");
     locker.release();

@@ -29,10 +29,29 @@ export const HEARTBEAT_WRITE_TIMEOUT_MS = 5000;
 /** Max length of the stored error message. */
 export const HEARTBEAT_ERROR_MAX = 300;
 
+/**
+ * TOTAL: never throws, whatever was thrown (it runs inside catch blocks — a throw here would escape
+ * the polling loop). Anything that cannot be turned into text (null-prototype object, a `message`
+ * getter or `toString` that throws) becomes "unknown error".
+ */
 export function shortError(e: unknown): string {
-  const raw = (e as any)?.message ?? e;
-  const s = String(raw ?? "unknown error").replace(/\s+/g, " ").trim() || "unknown error";
+  let s: string;
+  try {
+    const raw = (e as any)?.message ?? e;
+    s = String(raw ?? "unknown error").replace(/\s+/g, " ").trim() || "unknown error";
+  } catch {
+    s = "unknown error";
+  }
   return s.length > HEARTBEAT_ERROR_MAX ? s.slice(0, HEARTBEAT_ERROR_MAX - 1) + "…" : s;
+}
+
+/** Calls a logging callback; a callback that throws is ignored (logging must never break polling). */
+function safely(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // ignore
+  }
 }
 
 /** The outcome of one cycle from the errors it collected: none → ok. */
@@ -49,7 +68,7 @@ export async function observeCycle(body: () => Promise<void>, onError: (e: any) 
     await body();
     return { ok: true };
   } catch (e) {
-    onError(e);
+    safely(() => onError(e));
     return cycleOutcome([shortError(e)]);
   }
 }
@@ -67,7 +86,7 @@ export async function runPasses(
     try {
       await pass.run();
     } catch (e) {
-      onError(pass.col, e);
+      safely(() => onError(pass.col, e));
       errors.push(`${pass.col}: ${shortError(e)}`);
     }
   }

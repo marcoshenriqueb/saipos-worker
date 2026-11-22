@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import { Pool } from "pg";
 import type { HeartbeatLoop, HeartbeatOutcome, HeartbeatWriter } from "./heartbeat";
 
 /**
@@ -9,6 +9,28 @@ import type { HeartbeatLoop, HeartbeatOutcome, HeartbeatWriter } from "./heartbe
  */
 export const HEARTBEAT_LOCK_TIMEOUT_MS = 2000;
 export const HEARTBEAT_STATEMENT_TIMEOUT_MS = 4000;
+
+/**
+ * The heartbeat has its OWN pool, separate from the ingestion pool (src/db.ts): a saturated or stuck
+ * ingestion pool can never delay a heartbeat, and a stuck heartbeat can never take an ingestion
+ * connection. One connection; waiting for it is bounded (connectionTimeoutMillis); every query is
+ * bounded on the client too (query_timeout — covers BEGIN/SET, which the server timeouts set by
+ * those very statements cannot); idle connections are closed so the pool does not pin one.
+ */
+export const HEARTBEAT_POOL_OPTIONS = {
+  max: 1,
+  connectionTimeoutMillis: 2000,
+  query_timeout: HEARTBEAT_STATEMENT_TIMEOUT_MS + 500,
+  idleTimeoutMillis: 30_000,
+} as const;
+
+export function makeHeartbeatPool(connectionString: string, onError: (e: Error) => void = (e) =>
+  console.error("⚠️ Heartbeat pool idle-client error (polling continues):", e?.message || e)): Pool {
+  const pool = new Pool({ connectionString, ...HEARTBEAT_POOL_OPTIONS });
+  // Without a listener, an error on an idle client is an unhandled 'error' event → process exit.
+  pool.on("error", onError);
+  return pool;
+}
 
 /**
  * Success: sets last_attempt_at and last_success_at; last_error/last_error_at are KEPT as history

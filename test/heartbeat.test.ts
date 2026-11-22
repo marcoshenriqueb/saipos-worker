@@ -172,3 +172,50 @@ test("financial: runPasses — both passes ok → ok; one failing → not ok, th
   const both = await runPasses([pass("date", "a"), pass("updated_at", "b")], quiet);
   assert.deepEqual(both, { ok: false, error: "date: a; updated_at: b" });
 });
+
+// ── Round 2: shortError must be total (it runs inside catch blocks) ────────────────────────────
+const nullProto = () => Object.create(null);
+const throwingMessage = () =>
+  Object.defineProperty({}, "message", {
+    get() {
+      throw new Error("getter boom");
+    },
+  });
+
+test("shortError never throws: null-prototype object, throwing message getter, throwing toString", () => {
+  assert.equal(shortError(nullProto()), "unknown error");
+  assert.equal(shortError(throwingMessage()), "unknown error");
+  const badToString = { message: { toString() { throw new Error("x"); } } };
+  assert.equal(shortError(badToString), "unknown error");
+  assert.equal(shortError(Symbol("s")), "Symbol(s)");
+});
+
+test("observeCycle with a thrown Object.create(null) → not ok, does not throw", async () => {
+  const seen: unknown[] = [];
+  const o = await observeCycle(async () => { throw nullProto(); }, (e) => seen.push(e));
+  assert.deepEqual(o, { ok: false, error: "unknown error" });
+  assert.equal(seen.length, 1);
+});
+
+test("observeCycle with an error whose message getter throws → not ok, does not throw", async () => {
+  const o = await observeCycle(async () => { throw throwingMessage(); }, () => undefined);
+  assert.deepEqual(o, { ok: false, error: "unknown error" });
+});
+
+test("observeCycle: a throwing onError does not escape", async () => {
+  const o = await observeCycle(async () => { throw new Error("a"); }, () => { throw new Error("log down"); });
+  assert.deepEqual(o, { ok: false, error: "a" });
+});
+
+test("runPasses with poisoned errors and a throwing onError → not ok, both passes ran", async () => {
+  const ran: string[] = [];
+  const o = await runPasses(
+    [
+      { col: "date", run: async () => { ran.push("date"); throw nullProto(); } },
+      { col: "updated_at", run: async () => { ran.push("updated_at"); throw throwingMessage(); } },
+    ],
+    () => { throw new Error("log down"); }
+  );
+  assert.deepEqual(o, { ok: false, error: "date: unknown error; updated_at: unknown error" });
+  assert.deepEqual(ran, ["date", "updated_at"]);
+});

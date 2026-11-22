@@ -1,8 +1,9 @@
-import { pool } from "./db";
+import { config } from "./config";
 import { HeartbeatLoop, HeartbeatOutcome, makeFailureLogger, recordHeartbeat } from "./heartbeat";
-import { makeHeartbeatWriter } from "./heartbeatSql";
+import { makeHeartbeatPool, makeHeartbeatWriter } from "./heartbeatSql";
 
-const write = makeHeartbeatWriter(pool);
+// Its OWN pool — never the ingestion pool of src/db.ts (see heartbeatSql.ts).
+const write = makeHeartbeatWriter(makeHeartbeatPool(config.databaseUrl));
 const logger = makeFailureLogger();
 
 /** Records the outcome of one polling cycle. Never throws. */
