@@ -301,3 +301,30 @@ test("notify: a real postDiscord without webhook does not crash the alert path",
   assert.equal(r, "alert");
   assert.ok(lines.some((l) => /HEALTH_CHECK_WEBHOOK_URL/.test(l)));
 });
+
+test("postDiscord: the response body is released (cancelled) on success and on HTTP error", async () => {
+  for (const okStatus of [true, false]) {
+    let cancelled = 0;
+    const { log } = capture();
+    await postDiscord(WEBHOOK, "olá", {
+      fetch: (async () => ({
+        ok: okStatus,
+        status: okStatus ? 204 : 500,
+        body: {
+          cancel: async () => {
+            cancelled++;
+          },
+        },
+      })) as any,
+      log,
+    });
+    assert.equal(cancelled, 1, `body not released (ok=${okStatus})`);
+  }
+  // a body whose cancel throws does not change the outcome
+  const { log } = capture();
+  const sent = await postDiscord(WEBHOOK, "olá", {
+    fetch: (async () => ({ ok: true, status: 204, body: { cancel: async () => { throw new Error("x"); } } })) as any,
+    log,
+  });
+  assert.equal(sent, true);
+});

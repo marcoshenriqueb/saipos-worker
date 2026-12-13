@@ -178,7 +178,10 @@ export function formatSweepRecovery(a: {
 // Discord
 // ---------------------------------------------------------------------------
 
-type FetchLike = (url: string, init: any) => Promise<{ ok: boolean; status: number }>;
+type FetchLike = (
+  url: string,
+  init: any
+) => Promise<{ ok: boolean; status: number; body?: { cancel?: () => Promise<void> } | null }>;
 
 function redact(text: string, url: string | null): string {
   let s = text;
@@ -208,6 +211,12 @@ export async function postDiscord(
       body: JSON.stringify({ content }),
       signal: AbortSignal.timeout(deps.timeoutMs ?? POST_TIMEOUT_MS),
     });
+    // The body is never read: release it so the connection is not held open.
+    try {
+      await res.body?.cancel?.();
+    } catch {
+      // ignore
+    }
     if (!res.ok) {
       deps.log.error(`🧹 Sweep alert: Discord answered HTTP ${res.status}; message not delivered.`);
       return false;
