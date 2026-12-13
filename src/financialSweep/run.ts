@@ -1,7 +1,9 @@
 import { config } from "../config";
-import { hasTombstoneSchema, upsertFinancialTransactionRaw } from "../db";
+import { hasTombstoneSchema, pool, upsertFinancialTransactionRaw } from "../db";
 import { financialTransactionsAll } from "../saipos/dataApi";
 import { fmtUtc, sleep } from "../utils/common";
+import { notifySweepOutcome, postDiscord } from "./alert";
+import { loadSweepHistory } from "./alertSql";
 import {
   applyStrikes,
   countMirrorRowsInWindow,
@@ -210,6 +212,17 @@ export async function runFinancialSweep(opts: {
     }
     return { sweepId, status: "failed" };
   } finally {
+    // Still under the lock, so no other sweep can be recorded in between. Never throws.
+    if (sweepId != null) {
+      await notifySweepOutcome({
+        sweepId,
+        cfg: config.financialSweepAlert,
+        timeZone: cfg.timeZone,
+        loadHistory: (id) => loadSweepHistory(pool, id),
+        post: (url, content) => postDiscord(url, content, { log: console }),
+        log: console,
+      });
+    }
     await releaseSweepLock(lock);
   }
 }

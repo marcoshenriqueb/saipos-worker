@@ -1,0 +1,303 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  decideSweepAlert,
+  formatSweepAlert,
+  formatSweepRecovery,
+  notifySweepOutcome,
+  parseSweepAlertConfig,
+  postDiscord,
+  SweepAlertConfig,
+  SweepRunRecord,
+} from "../src/financialSweep/alert";
+
+const WEBHOOK = "https://discord.com/api/webhooks/123456/SECRET-TOKEN-xyz";
+
+let nextId = 100;
+function run(status: string, o: Partial<SweepRunRecord> = {}): SweepRunRecord {
+  return {
+    id: nextId++,
+    status,
+    startedAt: new Date("2026-12-13T15:30:00Z"),
+    abortReason: null,
+    candidates: 0,
+    breakerLimit: null,
+    windowsTotal: 114,
+    windowsFailed: 0,
+    ...o,
+  };
+}
+const breaker = (o: Partial<SweepRunRecord> = {}) =>
+  run("aborted", {
+    candidates: 2665,
+    breakerLimit: 1050,
+    abortReason: "circuit breaker: 2665 candidates > limit 1050 (max(50, 5% of 21000)); rerun manually with --force after review",
+    ...o,
+  });
+const windowFail = (o: Partial<SweepRunRecord> = {}) =>
+  run("aborted", {
+    windowsFailed: 1,
+    abortReason:
+      "1/114 window(s) failed; first: 2030-01-01T00:00:00.000Z..2030-01-15T23:59:59.000Z: DATA API HTTP 504: PGRST003",
+    ...o,
+  });
+const ok = () => run("complete");
+
+// history is newest first: [this run, the one before, ...]
+
+// --- decideSweepAlert -----------------------------------------------------
+
+test("decide: alerts exactly when the streak reaches N", () => {
+  assert.equal(decideSweepAlert([windowFail(), breaker(), ok()], 3).kind, "none"); // streak 2
+  const d = decideSweepAlert([windowFail(), breaker(), breaker(), ok()], 3); // streak 3
+  assert.equal(d.kind, "alert");
+  if (d.kind === "alert") assert.equal(d.streak, 3);
+  // no complete run ever recorded: a streak of exactly N still alerts
+  assert.equal(decideSweepAlert([breaker(), breaker(), breaker()], 3).kind, "alert");
+});
+
+test("decide: does not alert again at N+1 (and beyond)", () => {
+  assert.equal(decideSweepAlert([breaker(), breaker(), breaker(), breaker(), ok()], 3).kind, "none");
+  assert.equal(decideSweepAlert([breaker(), breaker(), breaker(), breaker(), breaker()], 3).kind, "none");
+});
+
+test("decide: recovery when a run completes after an alerted streak (≥ N)", () => {
+  const d = decideSweepAlert([ok(), breaker(), breaker(), windowFail(), breaker(), ok()], 3);
+  assert.equal(d.kind, "recovery");
+  if (d.kind === "recovery") assert.equal(d.previousStreak, 4);
+  // exactly N before → recovery too
+  assert.equal(decideSweepAlert([ok(), breaker(), breaker(), breaker()], 3).kind, "recovery");
+});
+
+test("decide: no recovery message when the streak never reached N", () => {
+  assert.equal(decideSweepAlert([ok(), breaker(), breaker(), ok()], 3).kind, "none");
+  assert.equal(decideSweepAlert([ok(), ok()], 3).kind, "none");
+  assert.equal(decideSweepAlert([ok()], 3).kind, "none");
+});
+
+test("decide: failed and interrupted (still 'running') runs count as not completed", () => {
+  assert.equal(decideSweepAlert([run("failed"), run("running"), breaker(), ok()], 3).kind, "alert");
+});
+
+test("decide: N = 1 alerts on the first failure and recovers on the next complete", () => {
+  assert.equal(decideSweepAlert([breaker(), ok()], 1).kind, "alert");
+  assert.equal(decideSweepAlert([breaker(), breaker(), ok()], 1).kind, "none");
+  assert.equal(decideSweepAlert([ok(), breaker()], 1).kind, "recovery");
+});
+
+test("decide: empty history → none", () => {
+  assert.equal(decideSweepAlert([], 3).kind, "none");
+});
+
+// --- messages -------------------------------------------------------------
+
+const TZ = "America/Sao_Paulo";
+
+test("alert message: breaker — server, streak, candidates vs limit, and the manual --force note", () => {
+  const msg = formatSweepAlert({ server: "sheesh", streak: 3, last: breaker({ id: 77 }), timeZone: TZ });
+  assert.match(msg, /\[sheesh\]/);
+  assert.match(msg, /3 rodadas seguidas/);
+  assert.match(msg, /#77/);
+  assert.match(msg, /13\/12 12:30/); // 15:30Z in São Paulo
+  assert.match(msg, /disjuntor/);
+  assert.match(msg, /2\.665 candidatas/);
+  assert.match(msg, /limite 1\.050/);
+  assert.match(msg, /--force/);
+  assert.ok(msg.length < 2000);
+});
+
+test("alert message: window error — shows the window/error, no --force note", () => {
+  const msg = formatSweepAlert({ server: "ilili", streak: 3, last: windowFail(), timeZone: TZ });
+  assert.match(msg, /\[ilili\]/);
+  assert.match(msg, /janela/);
+  assert.match(msg, /504/);
+  assert.match(msg, /2030-01-01/);
+  assert.doesNotMatch(msg, /--force/);
+});
+
+test("alert message: an exception / an interrupted run are described, long reasons truncated", () => {
+  const failed = formatSweepAlert({
+    server: "x",
+    streak: 3,
+    last: run("failed", { abortReason: "connection terminated " + "y".repeat(2000) }),
+    timeZone: TZ,
+  });
+  assert.match(failed, /erro/);
+  assert.ok(failed.length < 1000);
+  const running = formatSweepAlert({ server: "x", streak: 3, last: run("running"), timeZone: TZ });
+  assert.match(running, /interrompida/);
+});
+
+test("recovery message: server, run and how many runs had failed", () => {
+  const msg = formatSweepRecovery({ server: "sheesh", previousStreak: 4, last: run("complete", { id: 90 }), timeZone: TZ });
+  assert.match(msg, /\[sheesh\]/);
+  assert.match(msg, /voltou a completar/);
+  assert.match(msg, /#90/);
+  assert.match(msg, /4 rodadas/);
+});
+
+// --- config ---------------------------------------------------------------
+
+test("alert config: defaults (3 runs, server from DOMAIN_BASE's first label, webhook from env)", () => {
+  const c = parseSweepAlertConfig({ DOMAIN_BASE: "sheesh.example.com.br", HEALTH_CHECK_WEBHOOK_URL: WEBHOOK }, "abc123");
+  assert.equal(c.alertAfter, 3);
+  assert.equal(c.server, "sheesh");
+  assert.equal(c.webhookUrl, WEBHOOK);
+});
+
+test("alert config: server falls back to the hostname; webhook unset/blank → null", () => {
+  const c = parseSweepAlertConfig({ HEALTH_CHECK_WEBHOOK_URL: "  " }, "abc123");
+  assert.equal(c.server, "abc123");
+  assert.equal(c.webhookUrl, null);
+  assert.equal(parseSweepAlertConfig({ DOMAIN_BASE: '"ilili.x.com"' }, "h").server, "ilili");
+});
+
+test("alert config: FINANCIAL_SWEEP_ALERT_AFTER override and validation", () => {
+  assert.equal(parseSweepAlertConfig({ FINANCIAL_SWEEP_ALERT_AFTER: "5" }, "h").alertAfter, 5);
+  assert.equal(parseSweepAlertConfig({ FINANCIAL_SWEEP_ALERT_AFTER: "" }, "h").alertAfter, 3);
+  for (const bad of ["0", "-1", "2.5", "x"]) {
+    assert.throws(() => parseSweepAlertConfig({ FINANCIAL_SWEEP_ALERT_AFTER: bad }, "h"), /FINANCIAL_SWEEP_ALERT_AFTER/);
+  }
+});
+
+// --- Discord post ---------------------------------------------------------
+
+function capture() {
+  const lines: string[] = [];
+  const log = {
+    log: (...a: any[]) => void lines.push(a.join(" ")),
+    warn: (...a: any[]) => void lines.push(a.join(" ")),
+    error: (...a: any[]) => void lines.push(a.join(" ")),
+  };
+  return { lines, log };
+}
+
+test("postDiscord: posts {content} as JSON to the webhook", async () => {
+  const calls: any[] = [];
+  const { log } = capture();
+  const sent = await postDiscord(WEBHOOK, "olá", {
+    fetch: (async (url: string, init: any) => {
+      calls.push({ url, init });
+      return { ok: true, status: 204 };
+    }) as any,
+    log,
+  });
+  assert.equal(sent, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, WEBHOOK);
+  assert.equal(calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { content: "olá" });
+});
+
+test("postDiscord: no webhook → warns and skips, never calls fetch", async () => {
+  let called = false;
+  const { lines, log } = capture();
+  const sent = await postDiscord(null, "olá", {
+    fetch: (async () => {
+      called = true;
+      return { ok: true, status: 204 };
+    }) as any,
+    log,
+  });
+  assert.equal(sent, false);
+  assert.equal(called, false);
+  assert.ok(lines.some((l) => /HEALTH_CHECK_WEBHOOK_URL/.test(l)));
+});
+
+test("postDiscord: a thrown error or HTTP error is swallowed, and the URL never reaches the logs", async () => {
+  for (const f of [
+    async () => {
+      throw new Error(`fetch failed for ${WEBHOOK}: ECONNRESET`);
+    },
+    async () => ({ ok: false, status: 404 }),
+  ]) {
+    const { lines, log } = capture();
+    const sent = await postDiscord(WEBHOOK, "olá", { fetch: f as any, log });
+    assert.equal(sent, false);
+    assert.ok(lines.length > 0, "the failure is logged");
+    for (const l of lines) {
+      assert.ok(!l.includes("SECRET-TOKEN"), `webhook leaked into log: ${l}`);
+      assert.ok(!l.includes("/api/webhooks/"), `webhook leaked into log: ${l}`);
+    }
+  }
+});
+
+// --- notifySweepOutcome (the glue the sweep calls) ------------------------
+
+const CFG: SweepAlertConfig = { alertAfter: 3, webhookUrl: WEBHOOK, server: "sheesh" };
+
+test("notify: posts the alert at N, nothing at N+1, recovery after", async () => {
+  const posted: string[] = [];
+  const post = async (_u: string | null, content: string) => {
+    posted.push(content);
+    return true;
+  };
+  const { log } = capture();
+  const go = (history: SweepRunRecord[]) =>
+    notifySweepOutcome({ sweepId: history[0]?.id ?? 1, cfg: CFG, timeZone: TZ, loadHistory: async () => history, post, log });
+
+  assert.equal(await go([breaker(), breaker(), breaker(), ok()]), "alert");
+  assert.equal(await go([breaker(), breaker(), breaker(), breaker(), ok()]), "none");
+  assert.equal(await go([ok(), breaker(), breaker(), breaker(), breaker(), ok()]), "recovery");
+  assert.equal(posted.length, 2);
+  assert.match(posted[0], /não completou/);
+  assert.match(posted[1], /voltou a completar/);
+});
+
+test("notify: passes the configured webhook (null → postDiscord skips)", async () => {
+  const urls: (string | null)[] = [];
+  const { log } = capture();
+  await notifySweepOutcome({
+    sweepId: 1,
+    cfg: { ...CFG, webhookUrl: null },
+    timeZone: TZ,
+    loadHistory: async () => [breaker(), breaker(), breaker()],
+    post: async (u) => {
+      urls.push(u);
+      return false;
+    },
+    log,
+  });
+  assert.deepEqual(urls, [null]);
+});
+
+test("notify: never throws — history load failure or post failure is logged and swallowed", async () => {
+  const { lines, log } = capture();
+  const r1 = await notifySweepOutcome({
+    sweepId: 1,
+    cfg: CFG,
+    timeZone: TZ,
+    loadHistory: async () => {
+      throw new Error("db down");
+    },
+    post: async () => true,
+    log,
+  });
+  assert.equal(r1, "error");
+  const r2 = await notifySweepOutcome({
+    sweepId: 1,
+    cfg: CFG,
+    timeZone: TZ,
+    loadHistory: async () => [breaker(), breaker(), breaker()],
+    post: async () => {
+      throw new Error(`boom ${WEBHOOK}`);
+    },
+    log,
+  });
+  assert.equal(r2, "error");
+  for (const l of lines) assert.ok(!l.includes("SECRET-TOKEN"), `webhook leaked into log: ${l}`);
+});
+
+test("notify: a real postDiscord without webhook does not crash the alert path", async () => {
+  const { lines, log } = capture();
+  const r = await notifySweepOutcome({
+    sweepId: 1,
+    cfg: { ...CFG, webhookUrl: null },
+    timeZone: TZ,
+    loadHistory: async () => [breaker(), breaker(), breaker()],
+    post: (u, c) => postDiscord(u, c, { log }),
+    log,
+  });
+  assert.equal(r, "alert");
+  assert.ok(lines.some((l) => /HEALTH_CHECK_WEBHOOK_URL/.test(l)));
+});
