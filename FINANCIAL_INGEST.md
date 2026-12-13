@@ -87,7 +87,7 @@ next read after a restart is at most 16 h away. A slot already fired is never fi
 hair early and the sweep returns at once (e.g. skipped on the lock).
 
 **Alert when the sweep stops completing.** A run that does not complete — circuit breaker, a window that failed
-after its retries, an exception, or a run left `running` because the worker restarted mid-read — propagates no
+after its retries, an exception, or a run with no recorded result (left `running`: the worker stopped mid-read, or recording the result failed) — propagates no
 deletion. When `FINANCIAL_SWEEP_ALERT_AFTER` (default 3) runs in a row did not complete, one message goes to the
 Discord webhook in `HEALTH_CHECK_WEBHOOK_URL` (the "Dev ops" channel of the host health check; the worker gets it
 from the stack's `.env`). It names the server (first label of `DOMAIN_BASE`, as `health-check.sh`; hostname if

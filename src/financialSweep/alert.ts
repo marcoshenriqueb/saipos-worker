@@ -2,7 +2,7 @@
  * Alert when the financial deletion sweep stops completing.
  *
  * A sweep that does not complete (circuit breaker, a window that failed after its retries, an exception,
- * or a run that never finished because the worker restarted mid-read) propagates no deletion at all. When
+ * or a run left with no recorded result — status still 'running') propagates no deletion at all. When
  * that happens N runs in a row (FINANCIAL_SWEEP_ALERT_AFTER, default 3) one message goes to the Discord
  * webhook in HEALTH_CHECK_WEBHOOK_URL (the "Dev ops" channel the host health check already uses); when a
  * run completes again after such a streak, one recovery message.
@@ -144,7 +144,8 @@ function describeReason(r: SweepRunRecord): string {
   if (r.status === "aborted" && r.windowsFailed > 0) return `janela com erro — ${clip(r.abortReason ?? "sem detalhe")}`;
   if (r.status === "aborted") return `abortada — ${clip(r.abortReason ?? "sem detalhe")}`;
   if (r.status === "failed") return `erro — ${clip(r.abortReason ?? "sem detalhe")}`;
-  if (r.status === "running") return "interrompida antes de terminar (worker reiniciado no meio da leitura?)";
+  // 'running' = no result was ever recorded: the worker stopped mid-read, or recording the result failed.
+  if (r.status === "running") return "rodada sem resultado registrado";
   return clip(`${r.status}${r.abortReason ? ` — ${r.abortReason}` : ""}`);
 }
 

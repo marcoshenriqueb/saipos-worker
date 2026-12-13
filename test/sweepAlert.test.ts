@@ -125,7 +125,9 @@ test("alert message: an exception / an interrupted run are described, long reaso
   assert.match(failed, /erro/);
   assert.ok(failed.length < 1000);
   const running = formatSweepAlert({ server: "x", streak: 3, last: run("running"), timeZone: TZ });
-  assert.match(running, /interrompida/);
+  assert.match(running, /rodada sem resultado registrado/);
+  // the cause is unknown (restart mid-read OR recording the result failed): no guess in the text
+  assert.doesNotMatch(running, /reinici/);
 });
 
 test("recovery message: server, run and how many runs had failed", () => {
