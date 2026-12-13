@@ -1,17 +1,21 @@
 /**
- * Alert when the financial deletion sweep stops completing.
+ * Alert when the financial deletion sweep stops completing — and keep alerting while it stays broken.
  *
  * A sweep that does not complete (circuit breaker, a window that failed after its retries, an exception,
  * or a run left with no recorded result — status still 'running') propagates no deletion at all. When
- * that happens N runs in a row (FINANCIAL_SWEEP_ALERT_AFTER, default 3) one message goes to the Discord
- * webhook in HEALTH_CHECK_WEBHOOK_URL (the "Dev ops" channel the host health check already uses); when a
- * run completes again after such a streak, one recovery message.
+ * that happens N runs in a row (FINANCIAL_SWEEP_ALERT_AFTER, default 3) a message goes to the Discord
+ * webhook in HEALTH_CHECK_WEBHOOK_URL (the "Dev ops" channel the host health check already uses), and it
+ * REPEATS at every multiple of N while the streak lasts (3, 6, 9… — about every 1.5 days with two runs a
+ * day). When an apply run completes after a streak of N or more, one recovery message.
  *
  * No state of its own: the streak is derived from `financial_sweeps` (every run, scheduled or CLI, is
  * recorded there), so it survives a container restart. Only `apply` runs count (scheduled or manual):
- * a `dry_run` propagates nothing whatever its outcome, so it is neither a failure nor a recovery. "Alert once" falls out of the derivation: the
- * alert fires on the run whose streak is exactly N, the recovery on the complete run whose preceding
- * streak was ≥ N. A post that fails is logged and not retried.
+ * a `dry_run` propagates nothing whatever its outcome, so it is neither a failure nor a recovery.
+ * Why repeat instead of "alert once": not every run reaches the check (a restart mid-read leaves a
+ * 'running' row that is counted but never evaluated) and a post can be lost (Discord error, DB blip,
+ * container stopped mid-post; posts are not retried). Firing on every multiple of N means a skipped or
+ * lost alert is caught at the next multiple, without persisting delivery state (migrations are a manual
+ * deploy step in this repo).
  *
  * Everything here is total: the webhook URL is never printed, and nothing throws into the sweep.
  */
@@ -115,7 +119,7 @@ export function decideSweepAlert(rawHistory: SweepRunRecord[], alertAfter: numbe
     return previousStreak >= alertAfter ? { kind: "recovery", previousStreak, last } : { kind: "none", streak: 0 };
   }
   const streak = leadingNotCompleted(history);
-  return streak === alertAfter ? { kind: "alert", streak, last } : { kind: "none", streak };
+  return streak >= alertAfter && streak % alertAfter === 0 ? { kind: "alert", streak, last } : { kind: "none", streak };
 }
 
 // ---------------------------------------------------------------------------
@@ -158,9 +162,19 @@ function describeReason(r: SweepRunRecord): string {
   return clip(`${r.status}${r.abortReason ? ` — ${r.abortReason}` : ""}`);
 }
 
-export function formatSweepAlert(a: { server: string; streak: number; last: SweepRunRecord; timeZone: string }): string {
+export function formatSweepAlert(a: {
+  server: string;
+  streak: number;
+  alertAfter: number;
+  last: SweepRunRecord;
+  timeZone: string;
+}): string {
+  const headline =
+    a.streak > a.alertAfter
+      ? `continua sem completar: ${a.streak} rodadas seguidas (aviso repetido a cada ${a.alertAfter})`
+      : `não completou ${a.streak} rodadas seguidas`;
   const lines = [
-    `⚠️ **[${a.server}] saipos-worker: leitura de exclusões da Saipos não completou ${a.streak} rodadas seguidas**`,
+    `⚠️ **[${a.server}] saipos-worker: leitura de exclusões da Saipos ${headline}**`,
     `Última (#${a.last.id}, ${when(a.last.startedAt, a.timeZone)}): ${describeReason(a.last)}.`,
     "Enquanto não completar, lançamentos apagados na Saipos continuam no Mise.",
   ];
@@ -260,7 +274,13 @@ export async function notifySweepOutcome(args: {
     if (d.kind === "alert") {
       await args.post(
         args.cfg.webhookUrl,
-        formatSweepAlert({ server: args.cfg.server, streak: d.streak, last: d.last, timeZone: args.timeZone })
+        formatSweepAlert({
+          server: args.cfg.server,
+          streak: d.streak,
+          alertAfter: args.cfg.alertAfter,
+          last: d.last,
+          timeZone: args.timeZone,
+        })
       );
     } else if (d.kind === "recovery") {
       await args.post(
@@ -273,7 +293,9 @@ export async function notifySweepOutcome(args: {
         })
       );
     } else if (d.streak > 0) {
-      args.log.warn(`🧹 Sweep #${args.sweepId}: ${d.streak} run(s) in a row did not complete (alert at ${args.cfg.alertAfter}).`);
+      args.log.warn(
+        `🧹 Sweep #${args.sweepId}: ${d.streak} run(s) in a row did not complete (alert at every ${args.cfg.alertAfter}).`
+      );
     }
     return d.kind;
   } catch (e: any) {

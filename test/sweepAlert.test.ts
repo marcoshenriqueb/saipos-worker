@@ -57,9 +57,25 @@ test("decide: alerts exactly when the streak reaches N", () => {
   assert.equal(decideSweepAlert([breaker(), breaker(), breaker()], 3).kind, "alert");
 });
 
-test("decide: does not alert again at N+1 (and beyond)", () => {
-  assert.equal(decideSweepAlert([breaker(), breaker(), breaker(), breaker(), ok()], 3).kind, "none");
-  assert.equal(decideSweepAlert([breaker(), breaker(), breaker(), breaker(), breaker()], 3).kind, "none");
+const fails = (n: number) => Array.from({ length: n }, () => breaker());
+
+test("decide: repeats every N failures while the streak lasts (3, 6, 9…), silent in between", () => {
+  const kinds: string[] = [];
+  for (let streak = 1; streak <= 10; streak++) kinds.push(decideSweepAlert([...fails(streak), ok()], 3).kind);
+  assert.deepEqual(kinds, ["none", "none", "alert", "none", "none", "alert", "none", "none", "alert", "none"]);
+  const d = decideSweepAlert([...fails(6), ok()], 3);
+  if (d.kind === "alert") assert.equal(d.streak, 6);
+  else assert.fail("expected alert at 6");
+});
+
+test("decide: a restart that leaves 'running' skips past N → no alert at 4, alert at 6", () => {
+  // newest first: aborted, running (restart: never evaluated), aborted, aborted → streak 4
+  const four = [windowFail(), run("running"), breaker(), breaker(), ok()];
+  assert.equal(decideSweepAlert(four, 3).kind, "none");
+  assert.equal(decideSweepAlert([breaker(), ...four], 3).kind, "none"); // 5
+  const six = decideSweepAlert([breaker(), breaker(), ...four], 3);
+  assert.equal(six.kind, "alert");
+  if (six.kind === "alert") assert.equal(six.streak, 6);
 });
 
 test("decide: recovery when a run completes after an alerted streak (≥ N)", () => {
@@ -68,6 +84,14 @@ test("decide: recovery when a run completes after an alerted streak (≥ N)", ()
   if (d.kind === "recovery") assert.equal(d.previousStreak, 4);
   // exactly N before → recovery too
   assert.equal(decideSweepAlert([ok(), breaker(), breaker(), breaker()], 3).kind, "recovery");
+});
+
+test("decide: recovery after any streak >= N, also one that never hit a multiple after a lost post", () => {
+  for (const n of [3, 4, 5, 7]) {
+    const d = decideSweepAlert([ok(), ...fails(n), ok()], 3);
+    assert.equal(d.kind, "recovery", `streak ${n}`);
+    if (d.kind === "recovery") assert.equal(d.previousStreak, n);
+  }
 });
 
 test("decide: no recovery message when the streak never reached N", () => {
@@ -80,9 +104,9 @@ test("decide: failed and interrupted (still 'running') runs count as not complet
   assert.equal(decideSweepAlert([run("failed"), run("running"), breaker(), ok()], 3).kind, "alert");
 });
 
-test("decide: N = 1 alerts on the first failure and recovers on the next complete", () => {
+test("decide: N = 1 alerts on every failure and recovers on the next complete", () => {
   assert.equal(decideSweepAlert([breaker(), ok()], 1).kind, "alert");
-  assert.equal(decideSweepAlert([breaker(), breaker(), ok()], 1).kind, "none");
+  assert.equal(decideSweepAlert([breaker(), breaker(), ok()], 1).kind, "alert");
   assert.equal(decideSweepAlert([ok(), breaker()], 1).kind, "recovery");
 });
 
@@ -126,7 +150,7 @@ test("decide: only an APPLY run that completes sends the recovery", () => {
 const TZ = "America/Sao_Paulo";
 
 test("alert message: breaker — server, streak, candidates vs limit, and the manual --force note", () => {
-  const msg = formatSweepAlert({ server: "sheesh", streak: 3, last: breaker({ id: 77 }), timeZone: TZ });
+  const msg = formatSweepAlert({ server: "sheesh", streak: 3, alertAfter: 3, last: breaker({ id: 77 }), timeZone: TZ });
   assert.match(msg, /\[sheesh\]/);
   assert.match(msg, /3 rodadas seguidas/);
   assert.match(msg, /#77/);
@@ -138,8 +162,17 @@ test("alert message: breaker — server, streak, candidates vs limit, and the ma
   assert.ok(msg.length < 2000);
 });
 
+test("alert message: a repeat (streak > N) reads as 'continua sem completar' with the count", () => {
+  const first = formatSweepAlert({ server: "sheesh", streak: 3, alertAfter: 3, last: breaker(), timeZone: TZ });
+  assert.doesNotMatch(first, /continua sem completar/);
+  const again = formatSweepAlert({ server: "sheesh", streak: 6, alertAfter: 3, last: breaker(), timeZone: TZ });
+  assert.match(again, /continua sem completar/);
+  assert.match(again, /6 rodadas seguidas/);
+  assert.match(again, /--force/);
+});
+
 test("alert message: window error — shows the window/error, no --force note", () => {
-  const msg = formatSweepAlert({ server: "ilili", streak: 3, last: windowFail(), timeZone: TZ });
+  const msg = formatSweepAlert({ server: "ilili", streak: 3, alertAfter: 3, last: windowFail(), timeZone: TZ });
   assert.match(msg, /\[ilili\]/);
   assert.match(msg, /janela/);
   assert.match(msg, /504/);
@@ -151,12 +184,13 @@ test("alert message: an exception / an interrupted run are described, long reaso
   const failed = formatSweepAlert({
     server: "x",
     streak: 3,
+    alertAfter: 3,
     last: run("failed", { abortReason: "connection terminated " + "y".repeat(2000) }),
     timeZone: TZ,
   });
   assert.match(failed, /erro/);
   assert.ok(failed.length < 1000);
-  const running = formatSweepAlert({ server: "x", streak: 3, last: run("running"), timeZone: TZ });
+  const running = formatSweepAlert({ server: "x", streak: 3, alertAfter: 3, last: run("running"), timeZone: TZ });
   assert.match(running, /rodada sem resultado registrado/);
   // the cause is unknown (restart mid-read OR recording the result failed): no guess in the text
   assert.doesNotMatch(running, /reinici/);
@@ -260,7 +294,7 @@ test("postDiscord: a thrown error or HTTP error is swallowed, and the URL never 
 
 const CFG: SweepAlertConfig = { alertAfter: 3, webhookUrl: WEBHOOK, server: "sheesh" };
 
-test("notify: posts the alert at N, nothing at N+1, recovery after", async () => {
+test("notify: alert at 3, nothing at 4–5, repeat at 6 (catches a post lost at 3), recovery after", async () => {
   const posted: string[] = [];
   const post = async (_u: string | null, content: string) => {
     posted.push(content);
@@ -270,12 +304,37 @@ test("notify: posts the alert at N, nothing at N+1, recovery after", async () =>
   const go = (history: SweepRunRecord[]) =>
     notifySweepOutcome({ sweepId: history[0]?.id ?? 1, cfg: CFG, timeZone: TZ, loadHistory: async () => history, post, log });
 
-  assert.equal(await go([breaker(), breaker(), breaker(), ok()]), "alert");
-  assert.equal(await go([breaker(), breaker(), breaker(), breaker(), ok()]), "none");
-  assert.equal(await go([ok(), breaker(), breaker(), breaker(), breaker(), ok()]), "recovery");
-  assert.equal(posted.length, 2);
-  assert.match(posted[0], /não completou/);
-  assert.match(posted[1], /voltou a completar/);
+  assert.equal(await go([...fails(3), ok()]), "alert");
+  assert.equal(await go([...fails(4), ok()]), "none");
+  assert.equal(await go([...fails(5), ok()]), "none");
+  assert.equal(await go([...fails(6), ok()]), "alert");
+  assert.equal(await go([ok(), ...fails(6), ok()]), "recovery");
+  assert.equal(posted.length, 3);
+  assert.match(posted[0], /não completou 3 rodadas/);
+  assert.match(posted[1], /continua sem completar/);
+  assert.match(posted[1], /6 rodadas/);
+  assert.match(posted[2], /voltou a completar/);
+});
+
+test("notify: a post lost at 3 (Discord down) is followed by the alert at 6", async () => {
+  const { log } = capture();
+  let up = false;
+  const delivered: string[] = [];
+  const post = async (_u: string | null, content: string) => {
+    if (!up) return false; // Discord answered an error: lost, not retried
+    delivered.push(content);
+    return true;
+  };
+  const go = (history: SweepRunRecord[]) =>
+    notifySweepOutcome({ sweepId: history[0].id, cfg: CFG, timeZone: TZ, loadHistory: async () => history, post, log });
+  assert.equal(await go([...fails(3), ok()]), "alert");
+  assert.equal(delivered.length, 0);
+  up = true;
+  assert.equal(await go([...fails(4), ok()]), "none");
+  assert.equal(await go([...fails(5), ok()]), "none");
+  assert.equal(await go([...fails(6), ok()]), "alert");
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0], /6 rodadas/);
 });
 
 test("notify: passes the configured webhook (null → postDiscord skips)", async () => {

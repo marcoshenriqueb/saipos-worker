@@ -61,11 +61,15 @@ test("history = this run back to (not including) the previous complete run, newe
   assert.equal(decideSweepAlert(h, 3).kind, "alert");
 });
 
-test("derived from recorded runs: survives a restart — the 4th failure does not alert again", { skip }, async () => {
+test("derived from recorded runs (survives a restart): silent at 4 and 5, repeats at 6", { skip }, async () => {
   await insert("complete");
   for (let i = 0; i < 3; i++) await insert("aborted");
-  const d = await insert("aborted");
-  assert.equal(decideSweepAlert(await loadSweepHistory(pool, d), 3).kind, "none");
+  const kinds: string[] = [];
+  for (let i = 4; i <= 6; i++) {
+    const id = await insert(i === 4 ? "running" : "aborted"); // a restart mid-read in the streak
+    kinds.push(decideSweepAlert(await loadSweepHistory(pool, id), 3).kind);
+  }
+  assert.deepEqual(kinds, ["none", "none", "alert"]);
 });
 
 test("a complete run after the streak sees the streak it ended (recovery)", { skip }, async () => {

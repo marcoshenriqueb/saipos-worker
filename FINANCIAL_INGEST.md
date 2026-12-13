@@ -88,12 +88,17 @@ hair early and the sweep returns at once (e.g. skipped on the lock).
 
 **Alert when the sweep stops completing.** A run that does not complete — circuit breaker, a window that failed
 after its retries, an exception, or a run with no recorded result (left `running`: the worker stopped mid-read, or recording the result failed) — propagates no
-deletion. When `FINANCIAL_SWEEP_ALERT_AFTER` (default 3) runs in a row did not complete, one message goes to the
+deletion. When `FINANCIAL_SWEEP_ALERT_AFTER` (default 3) runs in a row did not complete, a message goes to the
 Discord webhook in `HEALTH_CHECK_WEBHOOK_URL` (the "Dev ops" channel of the host health check; the worker gets it
 from the stack's `.env`). It names the server (first label of `DOMAIN_BASE`, as `health-check.sh`; hostname if
 unset), the streak, the last reason (breaker with candidates vs limit, or the window/error) and, for the breaker,
-that it needs a manual `--force` run after review. Once per streak: nothing more at N+1, N+2…; when a run completes
-again, one recovery message. Example:
+that it needs a manual `--force` run after review. **It repeats at every multiple of N while the streak lasts**
+(3, 6, 9… failed runs — about every 1.5 days with two runs a day; silent in between), and a repeat reads
+"continua sem completar: 6 rodadas seguidas". Repeating is deliberate: not every run reaches the check (a restart
+mid-read leaves a `running` row that is counted but never evaluated) and a post can be lost (Discord error, DB blip,
+container stopped mid-post; posts are not retried), so a skipped or lost alert is caught at the next multiple —
+without storing delivery state (migrations are a manual deploy step here). When an apply run completes after a
+streak of N or more, one recovery message ("voltou a completar … depois de K rodadas sem completar"). Example:
 
 ```
 ⚠️ **[sheesh] saipos-worker: leitura de exclusões da Saipos não completou 3 rodadas seguidas**
@@ -101,6 +106,9 @@ again, one recovery message. Example:
 Enquanto não completar, lançamentos apagados na Saipos continuam no Mise.
 O disjuntor não libera sozinho: revisar a lista (`--mode=dry_run`) e rodar à mão com `--force` (FINANCIAL_INGEST.md).
 ```
+
+Repeat (6th failed run): first line becomes
+`⚠️ **[sheesh] saipos-worker: leitura de exclusões da Saipos continua sem completar: 6 rodadas seguidas (aviso repetido a cada 3)**`.
 
 The streak is **derived from `financial_sweeps`** (every run — scheduled or CLI — is recorded there; no extra
 state), so it survives container restarts. **Only `apply` runs count**, scheduled or manual (a manual
