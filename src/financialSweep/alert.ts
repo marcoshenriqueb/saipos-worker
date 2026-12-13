@@ -8,7 +8,8 @@
  * run completes again after such a streak, one recovery message.
  *
  * No state of its own: the streak is derived from `financial_sweeps` (every run, scheduled or CLI, is
- * recorded there), so it survives a container restart. "Alert once" falls out of the derivation: the
+ * recorded there), so it survives a container restart. Only `apply` runs count (scheduled or manual):
+ * a `dry_run` propagates nothing whatever its outcome, so it is neither a failure nor a recovery. "Alert once" falls out of the derivation: the
  * alert fires on the run whose streak is exactly N, the recovery on the complete run whose preceding
  * streak was ≥ N. A post that fails is logged and not retried.
  *
@@ -23,6 +24,8 @@ export type SweepRunRecord = {
   id: number;
   /** running | complete | aborted | failed */
   status: string;
+  /** dry_run | apply. Only apply runs count (see decideSweepAlert). */
+  mode: string;
   startedAt: Date;
   abortReason: string | null;
   candidates: number;
@@ -94,12 +97,18 @@ function leadingNotCompleted(rows: SweepRunRecord[]): number {
   return n;
 }
 
+const isApply = (r: SweepRunRecord) => r.mode === "apply";
+
 /**
  * `history` is newest first and starts with the run that just finished. It must reach back at least to
- * the previous complete run (or hold N+1 rows) for the counts to be exact.
+ * the previous complete apply run (or hold N+1 apply rows) for the counts to be exact.
+ *
+ * dry_run rows are ignored entirely: a dry_run that just finished decides nothing, and dry_runs inside
+ * the history neither extend nor end a streak.
  */
-export function decideSweepAlert(history: SweepRunRecord[], alertAfter: number): SweepAlertDecision {
-  if (history.length === 0) return { kind: "none", streak: 0 };
+export function decideSweepAlert(rawHistory: SweepRunRecord[], alertAfter: number): SweepAlertDecision {
+  if (rawHistory.length === 0 || !isApply(rawHistory[0])) return { kind: "none", streak: 0 };
+  const history = rawHistory.filter(isApply);
   const last = history[0];
   if (completed(last)) {
     const previousStreak = leadingNotCompleted(history.slice(1));

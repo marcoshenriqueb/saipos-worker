@@ -103,8 +103,10 @@ O disjuntor não libera sozinho: revisar a lista (`--mode=dry_run`) e rodar à m
 ```
 
 The streak is **derived from `financial_sweeps`** (every run — scheduled or CLI — is recorded there; no extra
-state), so it survives container restarts, and manual runs count too (a manual `--force` run that completes sends
-the recovery). Webhook unset → warning in the log with the message text, nothing sent. A failed post is logged
+state), so it survives container restarts. **Only `apply` runs count**, scheduled or manual (a manual
+`--mode=apply --force` run that completes sends the recovery). A `dry_run` propagates nothing whatever its outcome,
+so it is ignored entirely: it neither extends nor ends a streak, and never sends an alert or a recovery. Consequence:
+a host whose scheduled sweep runs in `dry_run` gets no alert at all. Webhook unset → warning in the log with the message text, nothing sent. A failed post is logged
 (without the URL) and not retried; it never breaks or delays the sweep beyond a 10 s timeout. Not covered: a run
 that cannot even be recorded (database down) is not counted.
 

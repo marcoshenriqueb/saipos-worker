@@ -34,11 +34,14 @@ beforeEach(async () => {
   if (url) await pool.query("truncate financial_sweeps restart identity");
 });
 
-async function insert(status: string, o: { candidates?: number; breakerLimit?: number; windowsFailed?: number } = {}) {
+async function insert(
+  status: string,
+  o: { candidates?: number; breakerLimit?: number; windowsFailed?: number; mode?: string } = {}
+) {
   const r = await pool.query(
     `insert into financial_sweeps (mode, status, candidates, breaker_limit, windows_failed, abort_reason)
-     values ('apply', $1, $2, $3, $4, $5) returning id`,
-    [status, o.candidates ?? 0, o.breakerLimit ?? null, o.windowsFailed ?? 0, status === "complete" ? null : "x"]
+     values ($6, $1, $2, $3, $4, $5) returning id`,
+    [status, o.candidates ?? 0, o.breakerLimit ?? null, o.windowsFailed ?? 0, status === "complete" ? null : "x", o.mode ?? "apply"]
   );
   return Number(r.rows[0].id);
 }
@@ -85,4 +88,27 @@ test("runs recorded after the given id are ignored; no complete run ever → who
   await insert("aborted");
   const h = await loadSweepHistory(pool, b);
   assert.deepEqual(h.map((x) => x.id), [b, a]);
+});
+
+test("dry_run rows: a complete dry_run does not end the apply streak; dry_run rows are left out", { skip }, async () => {
+  await insert("complete");
+  const a = await insert("aborted");
+  await insert("complete", { mode: "dry_run" });
+  const b = await insert("aborted");
+  await insert("aborted", { mode: "dry_run" });
+  const c = await insert("aborted");
+  const h = await loadSweepHistory(pool, c);
+  assert.deepEqual(h.map((x) => x.id), [c, b, a]);
+  assert.equal(decideSweepAlert(h, 3).kind, "alert");
+});
+
+test("dry_run row as the run just finished: returned first, and the decision is none", { skip }, async () => {
+  await insert("complete");
+  for (let i = 0; i < 3; i++) await insert("aborted");
+  const d = await insert("complete", { mode: "dry_run" });
+  const h = await loadSweepHistory(pool, d);
+  assert.equal(h[0].id, d);
+  assert.equal(h[0].mode, "dry_run");
+  assert.ok(h.slice(1).every((x) => x.mode === "apply"));
+  assert.equal(decideSweepAlert(h, 3).kind, "none");
 });

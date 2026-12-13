@@ -18,6 +18,7 @@ function run(status: string, o: Partial<SweepRunRecord> = {}): SweepRunRecord {
   return {
     id: nextId++,
     status,
+    mode: "apply",
     startedAt: new Date("2026-12-13T15:30:00Z"),
     abortReason: null,
     candidates: 0,
@@ -87,6 +88,37 @@ test("decide: N = 1 alerts on the first failure and recovers on the next complet
 
 test("decide: empty history → none", () => {
   assert.equal(decideSweepAlert([], 3).kind, "none");
+});
+
+// dry_run runs never count: neither as failure nor as recovery (only apply runs, manual or scheduled)
+const dry = (status: string) => run(status, { mode: "dry_run" });
+
+test("decide: dry_run failures in the middle do not count toward the streak", () => {
+  // apply streak is 2 (the dry_run abort is ignored) → no alert yet
+  assert.equal(decideSweepAlert([windowFail(), dry("aborted"), breaker(), ok()], 3).kind, "none");
+  // the 3rd APPLY failure alerts, whatever dry_runs sit in between
+  const d = decideSweepAlert([windowFail(), dry("aborted"), breaker(), dry("failed"), breaker(), ok()], 3);
+  assert.equal(d.kind, "alert");
+  if (d.kind === "alert") assert.equal(d.streak, 3);
+});
+
+test("decide: a dry_run that completes neither resets the streak nor sends a recovery", () => {
+  // it is the run just finished: nothing at all
+  assert.equal(decideSweepAlert([dry("complete"), breaker(), breaker(), breaker(), ok()], 3).kind, "none");
+  // it sits inside the streak: the streak goes on through it
+  assert.equal(decideSweepAlert([breaker(), dry("complete"), breaker(), breaker(), ok()], 3).kind, "alert");
+});
+
+test("decide: a dry_run that fails as the 3rd run in a row does not alert", () => {
+  assert.equal(decideSweepAlert([dry("aborted"), breaker(), breaker(), ok()], 3).kind, "none");
+  // ... and does not re-trigger the alert of the apply streak it follows
+  assert.equal(decideSweepAlert([dry("aborted"), breaker(), breaker(), breaker(), ok()], 3).kind, "none");
+});
+
+test("decide: only an APPLY run that completes sends the recovery", () => {
+  const d = decideSweepAlert([ok(), dry("complete"), breaker(), breaker(), breaker(), ok()], 3);
+  assert.equal(d.kind, "recovery");
+  if (d.kind === "recovery") assert.equal(d.previousStreak, 3);
 });
 
 // --- messages -------------------------------------------------------------
