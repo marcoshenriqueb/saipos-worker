@@ -15,8 +15,9 @@ import {
 import {
   buildWindows,
   computeSweepRange,
+  formatSweepTimes,
   MirrorRow,
-  nextRunAt,
+  nextSweepAt,
   planSweep,
   readWindow,
   SweepConfig,
@@ -213,7 +214,11 @@ export async function runFinancialSweep(opts: {
   }
 }
 
-/** Daily schedule inside the worker process. */
+/**
+ * Schedule inside the worker process: one sweep at each FINANCIAL_SWEEP_AT time (default 04:30 and 12:30,
+ * FINANCIAL_SWEEP_TZ). At most once per slot; a slot missed while the worker was down or busy is not caught
+ * up (see nextSweepAt).
+ */
 export async function runFinancialSweepScheduler(): Promise<void> {
   const cfg = config.financialSweep;
   if (cfg.mode === "off") {
@@ -225,12 +230,14 @@ export async function runFinancialSweepScheduler(): Promise<void> {
     return;
   }
 
-  const hhmm = `${String(cfg.at.hour).padStart(2, "0")}:${String(cfg.at.minute).padStart(2, "0")}`;
+  const slots = formatSweepTimes(cfg.at);
+  let lastFired: Date | undefined;
   while (true) {
     try {
-      const next = nextRunAt(new Date(), cfg.at.hour, cfg.at.minute, cfg.timeZone);
-      console.log(`🧹 Financial sweep (${cfg.mode}) next run at ${next.toISOString()} (${hhmm} ${cfg.timeZone})`);
+      const next = nextSweepAt(new Date(), cfg.at, cfg.timeZone, lastFired);
+      console.log(`🧹 Financial sweep (${cfg.mode}) next run at ${next.toISOString()} (${slots} ${cfg.timeZone})`);
       await sleep(Math.max(0, next.getTime() - Date.now()));
+      lastFired = next;
       await runFinancialSweep({ mode: cfg.mode === "apply" ? "apply" : "dry_run" });
     } catch (e: any) {
       console.error("❌ Financial sweep scheduler error:", e?.message || e);

@@ -1,5 +1,5 @@
 /**
- * Pure decision logic for the daily financial deletion sweep.
+ * Pure decision logic for the financial deletion sweep (twice a day by default).
  *
  * No config / DB / HTTP imports here: everything is passed in, so the rules
  * (window completeness, two strikes, clear-on-reappear, circuit breaker) are
@@ -17,10 +17,17 @@ export type SweepMode = "off" | "dry_run" | "apply";
 // Config parsing
 // ---------------------------------------------------------------------------
 
+export type SweepTime = { hour: number; minute: number };
+
+/** Default schedule: two complete reads a day (FINANCIAL_SWEEP_AT unset). */
+export const DEFAULT_SWEEP_AT = "04:30,12:30";
+/** Default min gap between strike 1 and strike 2 (FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS unset). */
+export const DEFAULT_MIN_STRIKE_GAP_HOURS = 6;
+
 export type SweepConfig = {
   mode: SweepMode;
-  /** Local time of the daily run, "HH:MM". */
-  at: { hour: number; minute: number };
+  /** Local times of the scheduled runs ("HH:MM" list), sorted, no duplicates, at least one. */
+  at: SweepTime[];
   timeZone: string;
   /** First `date` covered by the sweep (UTC midnight). */
   rangeStart: Date;
@@ -31,7 +38,7 @@ export type SweepConfig = {
   windowBackoffMs: number[];
   breakerMin: number;
   breakerPct: number;
-  /** Strike 2 needs missing_since to be at least this old (different sweep, different day). */
+  /** Strike 2 needs missing_since to be at least this old (always a different, later sweep). */
   minStrikeGapMs: number;
   maxPagesPerWindow: number;
 };
@@ -51,12 +58,36 @@ function envNum(env: Record<string, string | undefined>, name: string, fallback:
   return n;
 }
 
-export function parseSweepConfig(env: Record<string, string | undefined>): SweepConfig {
-  const atStr = (env.FINANCIAL_SWEEP_AT || "04:30").trim();
-  const m = /^(\d{1,2}):(\d{2})$/.exec(atStr);
-  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
-    throw new Error(`Invalid FINANCIAL_SWEEP_AT=${atStr} (expected HH:MM)`);
+/**
+ * FINANCIAL_SWEEP_AT: one "HH:MM" or a comma-separated list ("04:30,12:30"). Whitespace around entries is
+ * ignored; an empty entry, a malformed entry or a duplicate (same hour:minute, however written) is an error.
+ * Returned sorted by time of day.
+ */
+export function parseSweepTimes(v: string): SweepTime[] {
+  const raw = String(v);
+  const out: SweepTime[] = [];
+  const seen = new Set<number>();
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    const m = /^(\d{1,2}):(\d{2})$/.exec(entry);
+    if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
+      throw new Error(`Invalid FINANCIAL_SWEEP_AT=${raw} (entry ${JSON.stringify(entry)}; expected HH:MM or HH:MM,HH:MM,...)`);
+    }
+    const t = { hour: Number(m[1]), minute: Number(m[2]) };
+    const k = t.hour * 60 + t.minute;
+    if (seen.has(k)) throw new Error(`Invalid FINANCIAL_SWEEP_AT=${raw} (duplicate time ${entry})`);
+    seen.add(k);
+    out.push(t);
   }
+  return out.sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+}
+
+export function formatSweepTimes(times: SweepTime[]): string {
+  return times.map((t) => `${String(t.hour).padStart(2, "0")}:${String(t.minute).padStart(2, "0")}`).join(",");
+}
+
+export function parseSweepConfig(env: Record<string, string | undefined>): SweepConfig {
+  const at = parseSweepTimes(env.FINANCIAL_SWEEP_AT || DEFAULT_SWEEP_AT);
 
   const timeZone = (env.FINANCIAL_SWEEP_TZ || "America/Sao_Paulo").trim();
   try {
@@ -72,7 +103,7 @@ export function parseSweepConfig(env: Record<string, string | undefined>): Sweep
 
   return {
     mode: parseSweepMode(env.FINANCIAL_SWEEP_MODE),
-    at: { hour: Number(m[1]), minute: Number(m[2]) },
+    at,
     timeZone,
     rangeStart: new Date(`${rangeStartStr}T00:00:00.000Z`),
     forwardDays: envNum(env, "FINANCIAL_SWEEP_FORWARD_DAYS", 31),
@@ -81,7 +112,7 @@ export function parseSweepConfig(env: Record<string, string | undefined>): Sweep
     windowBackoffMs: [15_000, 30_000, 45_000, 60_000],
     breakerMin: envNum(env, "FINANCIAL_SWEEP_BREAKER_MIN", 50),
     breakerPct: envNum(env, "FINANCIAL_SWEEP_BREAKER_PCT", 5),
-    minStrikeGapMs: envNum(env, "FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS", 20) * 60 * 60 * 1000,
+    minStrikeGapMs: envNum(env, "FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS", DEFAULT_MIN_STRIKE_GAP_HOURS) * 60 * 60 * 1000,
     maxPagesPerWindow: 100,
   };
 }
@@ -392,4 +423,23 @@ export function nextRunAt(now: Date, hour: number, minute: number, timeZone: str
     if (guess > now.getTime()) return new Date(guess);
   }
   throw new Error("nextRunAt: could not compute next run");
+}
+
+/**
+ * Next scheduled sweep: the earliest of the configured local times that falls strictly after
+ * max(now, notBefore). Same semantics as the single-time scheduler it generalizes: there is no catch-up —
+ * a slot whose time passed while the worker was down (or while an earlier sweep was still running) is
+ * skipped, and the loop waits for the next one. `notBefore` is the instant of the slot the loop last fired:
+ * it guarantees a slot fires at most once even if the timer wakes a hair before the slot and the sweep
+ * returns at once (e.g. skipped on the lock).
+ */
+export function nextSweepAt(now: Date, times: SweepTime[], timeZone: string, notBefore?: Date): Date {
+  if (times.length === 0) throw new Error("nextSweepAt: no sweep times");
+  const ref = notBefore && notBefore.getTime() > now.getTime() ? notBefore : now;
+  let best: Date | null = null;
+  for (const t of times) {
+    const c = nextRunAt(ref, t.hour, t.minute, timeZone);
+    if (best == null || c.getTime() < best.getTime()) best = c;
+  }
+  return best!;
 }
