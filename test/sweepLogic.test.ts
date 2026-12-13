@@ -484,3 +484,18 @@ test("nextRunAt: 04:30 America/Sao_Paulo (UTC−3) → 07:30Z", () => {
     "2026-10-17T07:30:00.000Z"
   );
 });
+
+test("strike 2 at the default 6 h gap: 5 h after strike 1 → no; 7 h after → yes", () => {
+  const gap = parseSweepConfig({}).minStrikeGapMs;
+  const five = plan([okWindow("a")], [mirrorRow("a"), mirrorRow("gone", { missingSince: new Date(T0.getTime() - 5 * HOUR) })], {
+    minStrikeGapMs: gap,
+  });
+  assert.deepEqual(ids(five.candidates), ["gone"]);
+  assert.deepEqual(five.strike1, []);
+  assert.deepEqual(five.strike2, []);
+  const seven = plan([okWindow("a")], [mirrorRow("a"), mirrorRow("gone", { missingSince: new Date(T0.getTime() - 7 * HOUR) })], {
+    minStrikeGapMs: gap,
+  });
+  assert.deepEqual(ids(seven.strike2), ["gone"]);
+  assert.deepEqual(seven.strike1, []);
+});
