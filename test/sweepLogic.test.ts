@@ -7,7 +7,9 @@ import {
   keyWindowRows,
   MirrorRow,
   nextRunAt,
+  nextSweepAt,
   parseSweepConfig,
+  parseSweepTimes,
   planSweep,
   readWindow,
   rowKey,
@@ -370,8 +372,100 @@ test("config: mode defaults to dry_run and rejects junk", () => {
   assert.equal(parseSweepConfig({}).mode, "dry_run");
   assert.equal(parseSweepConfig({ FINANCIAL_SWEEP_MODE: "apply" }).mode, "apply");
   assert.throws(() => parseSweepConfig({ FINANCIAL_SWEEP_MODE: "yes" }));
-  assert.deepEqual(parseSweepConfig({}).at, { hour: 4, minute: 30 });
   assert.throws(() => parseSweepConfig({ FINANCIAL_SWEEP_AT: "25:00" }));
+});
+
+test("config: default schedule is two sweeps a day, 04:30 and 12:30", () => {
+  assert.deepEqual(parseSweepConfig({}).at, [
+    { hour: 4, minute: 30 },
+    { hour: 12, minute: 30 },
+  ]);
+  // empty env value = unset (as before)
+  assert.deepEqual(parseSweepConfig({ FINANCIAL_SWEEP_AT: "" }).at, parseSweepConfig({}).at);
+});
+
+test("config: min strike gap defaults to 6 hours; env override still works", () => {
+  assert.equal(parseSweepConfig({}).minStrikeGapMs, 6 * HOUR);
+  assert.equal(parseSweepConfig({ FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS: "20" }).minStrikeGapMs, 20 * HOUR);
+  assert.equal(parseSweepConfig({ FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS: "0" }).minStrikeGapMs, 0);
+  assert.throws(() => parseSweepConfig({ FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS: "six" }));
+});
+
+test("parseSweepTimes: the old single value stays valid", () => {
+  assert.deepEqual(parseSweepTimes("04:30"), [{ hour: 4, minute: 30 }]);
+  assert.deepEqual(parseSweepTimes("4:05"), [{ hour: 4, minute: 5 }]);
+});
+
+test("parseSweepTimes: comma-separated list, whitespace tolerated, sorted", () => {
+  assert.deepEqual(parseSweepTimes("12:30,04:30"), [
+    { hour: 4, minute: 30 },
+    { hour: 12, minute: 30 },
+  ]);
+  assert.deepEqual(parseSweepTimes(" 04:30 , 12:30 ,23:59"), [
+    { hour: 4, minute: 30 },
+    { hour: 12, minute: 30 },
+    { hour: 23, minute: 59 },
+  ]);
+});
+
+test("parseSweepTimes: malformed entries are rejected", () => {
+  for (const bad of ["", ",", "04:30,", ",04:30", "04:30,,12:30", "24:00", "12:60", "1230", "12:3", "12h30", "04:30;12:30", "-1:00", "abc"]) {
+    assert.throws(() => parseSweepTimes(bad), /FINANCIAL_SWEEP_AT/, `should reject ${JSON.stringify(bad)}`);
+  }
+  // through the config too
+  assert.throws(() => parseSweepConfig({ FINANCIAL_SWEEP_AT: "04:30,25:00" }), /FINANCIAL_SWEEP_AT/);
+});
+
+test("parseSweepTimes: duplicates are rejected (also when written differently)", () => {
+  assert.throws(() => parseSweepTimes("04:30,04:30"), /duplicate/);
+  assert.throws(() => parseSweepTimes("4:30,04:30"), /duplicate/);
+});
+
+// nextSweepAt — America/Sao_Paulo is UTC−3 (no DST): 04:30 local = 07:30Z, 12:30 local = 15:30Z.
+const SP = "America/Sao_Paulo";
+const TWO = [
+  { hour: 4, minute: 30 },
+  { hour: 12, minute: 30 },
+];
+const at = (iso: string, after?: string) =>
+  nextSweepAt(new Date(iso), TWO, SP, after ? new Date(after) : undefined).toISOString();
+
+test("nextSweepAt: two slots — picks the nearest one strictly after now", () => {
+  assert.equal(at("2026-12-13T05:00:00Z"), "2026-12-13T07:30:00.000Z"); // 02:00 local → 04:30
+  assert.equal(at("2026-12-13T07:30:00Z"), "2026-12-13T15:30:00.000Z"); // at 04:30 sharp → 12:30
+  assert.equal(at("2026-12-13T10:00:00Z"), "2026-12-13T15:30:00.000Z"); // 07:00 local → 12:30
+  assert.equal(at("2026-12-13T15:30:00Z"), "2026-12-14T07:30:00.000Z"); // at 12:30 sharp → tomorrow 04:30
+});
+
+test("nextSweepAt: day boundary in America/Sao_Paulo (local date ≠ UTC date)", () => {
+  // 22:00 local on the 13th = 01:00Z on the 14th → 04:30 local on the 14th
+  assert.equal(at("2026-12-14T01:00:00Z"), "2026-12-14T07:30:00.000Z");
+  // 23:59 local on Dec 31 → 04:30 local on Jan 1
+  assert.equal(at("2027-01-01T02:59:00Z"), "2027-01-01T07:30:00.000Z");
+});
+
+test("nextSweepAt: restart mid-day never re-runs a slot that already passed (no catch-up, as before)", () => {
+  // the 04:30 sweep ran (and took 20 min); the container restarts at 09:00 local → next is 12:30, not 04:30 again
+  assert.equal(at("2026-12-13T12:00:00Z"), "2026-12-13T15:30:00.000Z");
+  // restarted at 13:00 local: both slots passed today → tomorrow 04:30 (a missed slot is not caught up)
+  assert.equal(at("2026-12-13T16:00:00Z"), "2026-12-14T07:30:00.000Z");
+});
+
+test("nextSweepAt: a slot already fired is not fired again even if the clock reads just before it", () => {
+  // timer woke a hair early and the sweep was skipped instantly (lock held): now is still before 04:30,
+  // but the 04:30 slot was already fired → next is 12:30
+  assert.equal(at("2026-12-13T07:29:59.990Z", "2026-12-13T07:30:00.000Z"), "2026-12-13T15:30:00.000Z");
+  // without the guard it would pick 04:30 again
+  assert.equal(at("2026-12-13T07:29:59.990Z"), "2026-12-13T07:30:00.000Z");
+});
+
+test("nextSweepAt: single slot behaves like nextRunAt", () => {
+  for (const iso of ["2026-10-16T05:00:00Z", "2026-10-16T07:30:00Z", "2026-10-17T02:00:00Z"]) {
+    assert.equal(
+      nextSweepAt(new Date(iso), [{ hour: 4, minute: 30 }], SP).toISOString(),
+      nextRunAt(new Date(iso), 4, 30, SP).toISOString()
+    );
+  }
 });
 
 test("nextRunAt: 04:30 America/Sao_Paulo (UTC−3) → 07:30Z", () => {
@@ -389,4 +483,19 @@ test("nextRunAt: 04:30 America/Sao_Paulo (UTC−3) → 07:30Z", () => {
     nextRunAt(new Date("2026-10-17T02:00:00Z"), 4, 30, "America/Sao_Paulo").toISOString(),
     "2026-10-17T07:30:00.000Z"
   );
+});
+
+test("strike 2 at the default 6 h gap: 5 h after strike 1 → no; 7 h after → yes", () => {
+  const gap = parseSweepConfig({}).minStrikeGapMs;
+  const five = plan([okWindow("a")], [mirrorRow("a"), mirrorRow("gone", { missingSince: new Date(T0.getTime() - 5 * HOUR) })], {
+    minStrikeGapMs: gap,
+  });
+  assert.deepEqual(ids(five.candidates), ["gone"]);
+  assert.deepEqual(five.strike1, []);
+  assert.deepEqual(five.strike2, []);
+  const seven = plan([okWindow("a")], [mirrorRow("a"), mirrorRow("gone", { missingSince: new Date(T0.getTime() - 7 * HOUR) })], {
+    minStrikeGapMs: gap,
+  });
+  assert.deepEqual(ids(seven.strike2), ["gone"]);
+  assert.deepEqual(seven.strike1, []);
 });

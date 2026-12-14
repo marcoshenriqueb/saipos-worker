@@ -1,5 +1,7 @@
 import "dotenv/config";
+import { hostname } from "os";
 import { parseSweepConfig } from "./financialSweep/logic";
+import { parseSweepAlertConfig } from "./financialSweep/alert";
 
 /**
  * Ensures an environment variable exists.
@@ -157,14 +159,26 @@ export const config = {
   },
 
   /**
-   * Daily financial deletion sweep (docs/2026-10-16-deletion-propagation-design.md).
+   * Financial deletion sweep (docs/2026-10-16-deletion-propagation-design.md).
    *
    * FINANCIAL_SWEEP_MODE=off|dry_run|apply (default dry_run)
-   * FINANCIAL_SWEEP_AT=HH:MM (default 04:30), FINANCIAL_SWEEP_TZ (default America/Sao_Paulo)
+   * FINANCIAL_SWEEP_AT=HH:MM[,HH:MM...] (default 04:30,12:30 — two complete reads a day; a single
+   *   HH:MM still works), FINANCIAL_SWEEP_TZ (default America/Sao_Paulo)
    * FINANCIAL_SWEEP_RANGE_START (default 2025-09-01), FINANCIAL_SWEEP_FORWARD_DAYS (default 31)
    * FINANCIAL_SWEEP_SLEEP_MS (default 400), FINANCIAL_SWEEP_BREAKER_MIN (50),
-   * FINANCIAL_SWEEP_BREAKER_PCT (5), FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS (20)
+   * FINANCIAL_SWEEP_BREAKER_PCT (5), FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS (default 6; was 20)
    */
   financialSweep: parseSweepConfig(process.env),
+
+  /**
+   * Alert when the sweep does not complete N runs in a row (breaker, window error, exception, or a
+   * run interrupted by a restart): one Discord message at N, one when a run completes again.
+   *
+   * FINANCIAL_SWEEP_ALERT_AFTER (default 3)
+   * HEALTH_CHECK_WEBHOOK_URL — Discord webhook (the host health check's); unset → warning in the log,
+   *   nothing sent. Never logged.
+   * DOMAIN_BASE — its first label names the server in the message (as health-check.sh); else hostname.
+   */
+  financialSweepAlert: parseSweepAlertConfig(process.env, hostname()),
 
 };

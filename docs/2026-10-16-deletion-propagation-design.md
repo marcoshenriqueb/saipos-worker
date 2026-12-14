@@ -159,7 +159,7 @@ Não usar `received_at` como critério de decisão (continua sendo bumpado pelos
 
 | Passo | Regra |
 |---|---|
-| Agenda | 1×/dia (ex. 04:30 BRT), fora da rajada das 14h; loop próprio, não bloqueia os passes de 2 min |
+| Agenda | 1×/dia (ex. 04:30 BRT), fora da rajada das 14h; loop próprio, não bloqueia os passes de 2 min. **Atualizado 2026-12-13:** 2×/dia por padrão (04:30 e 12:30, ambos antes da rajada das 14h; leitura ≈ 20 min) — ver §3.8 |
 | Faixa | `date ∈ [2025-09-01, max(date no espelho) + 31d]`, arredondado em janelas de 15d **contíguas** (`end = próximo start − 1s`, como o backfill). Hoje ≈ 112 janelas |
 | Leitura | por janela, retry próprio (5 tentativas, backoff 15/30/45/60 s) além do retry interno de 5xx; `sleep 400ms` entre janelas |
 | Completude da janela | falha se: exceção; resposta não-array (não aceitar o `[]` silencioso de `extractRows`); `pages == maxPages` (truncamento); qualquer linha sem `id_store`/`id_store_fin_transaction` |
@@ -167,7 +167,7 @@ Não usar `received_at` como critério de decisão (continua sendo bumpado pelos
 | Upsert | toda linha vista: upsert normal no raw + `last_swept_at = sweep.started_at`, `missing_since = NULL`, `deleted_at_source = NULL` (revive) |
 | Candidatas | linhas do raw com `date ∈ [range_start + 1d, range_end − 1d]` e `last_swept_at < sweep.started_at` (ou nulo) e `deleted_at_source IS NULL` |
 | Strike 1 | `missing_since IS NULL` ⇒ `missing_since = sweep.started_at` (ainda **não** tombstona — protege contra paginação por offset que pula linha quando a origem muda entre páginas) |
-| Strike 2 | `missing_since` setado por uma varredura **anterior** completa ⇒ `deleted_at_source = now()` no raw **e** em `financial_transactions`, na mesma transação |
+| Strike 2 | `missing_since` setado por uma varredura **anterior** completa ⇒ `deleted_at_source = now()` no raw **e** em `financial_transactions`, na mesma transação. Intervalo mínimo entre os dois: `FINANCIAL_SWEEP_MIN_STRIKE_GAP_HOURS` (20 h na entrega; **6 h desde 2026-12-13**, §3.8) |
 | Disjuntor | se as candidatas de uma rodada passarem de `max(50, 5% das linhas vivas da faixa)` ⇒ abortar a marcação, logar alto, exigir rodada manual (`SWEEP_FORCE=1`). Hoje o sheesh teria 2.473 na **primeira** rodada — a carga inicial passa por um modo `--initial` revisado manualmente (dry-run → relatório → aplicar) |
 | Dry-run | `FINANCIAL_SWEEP_MODE=off|dry_run|apply`; `dry_run` grava só em `financial_sweeps` + log com a lista |
 
@@ -208,6 +208,20 @@ Não usar `received_at` como critério de decisão (continua sendo bumpado pelos
 Uma query barata (§2.2) a cada hora: linha na janela do pass `date` com `received_at` > 2h atrás ⇒ log/métrica "suspeita de deleção". Não tombstona; só antecipa o que o sweep confirmará.
 
 ---
+
+### 3.8 Atualização 2026-12-13 — duas leituras por dia e aviso quando a leitura não completa
+
+Motivo (brief de 11/12): (1) uma exclusão levava até ~2 dias para chegar ao Mise (1 leitura/dia + 20 h entre as marcações); (2) no sheesh a leitura abortou no disjuntor todos os dias desde que foi ligada e ninguém soube.
+
+| Item | Regra |
+|---|---|
+| Agenda | `FINANCIAL_SWEEP_AT` aceita lista `HH:MM,HH:MM` (o valor único antigo continua válido); padrão `04:30,12:30`. Entrada malformada ou duplicada é erro na subida; a lista é ordenada |
+| Semântica do agendador | a mesma de antes, generalizada: cada horário dispara no máximo 1× (o loop guarda o último horário disparado); **sem recuperação** — horário perdido com o worker fora do ar (ou com uma leitura anterior ainda rodando) é pulado, espera-se o próximo |
+| Intervalo entre marcações | padrão **6 h** (era 20). Não é zero de propósito: uma falha da Saipos que dure um tempo (API devolvendo dado incompleto sem erro) não pode ser pega por duas leituras seguidas. Com 04:30/12:30, a exclusão é confirmada na leitura seguinte (8 h ou 16 h depois) |
+| Aviso | se `FINANCIAL_SWEEP_ALERT_AFTER` (padrão 3) rodadas seguidas não completarem (disjuntor, janela com erro, exceção, ou rodada sem resultado registrado — ficou `running`: o worker parou no meio ou a gravação do resultado falhou), mensagem no webhook `HEALTH_CHECK_WEBHOOK_URL` (canal "Dev ops"). **Repete a cada múltiplo de N enquanto a sequência durar** (3, 6, 9… — ~1,5 dia com 2 rodadas/dia; a repetição diz "continua sem completar"). Uma mensagem de recuperação quando uma rodada `apply` completa depois de uma sequência ≥ N |
+| Por que repetir | nem toda rodada passa pela checagem (reinício no meio deixa uma linha `running` que conta mas não é avaliada) e um post pode se perder (erro do Discord, banco fora, container parado no meio; não há nova tentativa). Disparar em todo múltiplo de N pega o aviso pulado/perdido no múltiplo seguinte, sem guardar estado de entrega — migration aqui é passo manual de deploy, então ficou sem coluna nova |
+| Estado do aviso | nenhum novo: a sequência é derivada de `financial_sweeps` (rodadas agendadas e manuais), então sobrevive a reinício do container. Só rodadas `apply` contam; `dry_run` é ignorada por inteiro (nem falha, nem recuperação) |
+| O que não muda | duas leituras completas para marcar; leitura tudo-ou-nada; disjuntor; `--force` só manual |
 
 ## 4. O que o Mise precisa fazer
 
@@ -259,6 +273,6 @@ Uma query barata (§2.2) a cada hora: linha na janela do pass `date` com `receiv
 2. **Os 18 lançamentos pagos do sheesh** que sumiram da origem: foram limpezas intencionais? Decide se M5 pode virar automático no futuro.
 3. **2025-09 → 2025-12 nunca foi backfillado** (4.319 linhas no ilili, 3.660 no sheesh existem na API e não no espelho). Queremos? O sweep as traria de graça.
 4. **O que muda diariamente às ~14:06 nos pedidos** e re-normaliza ~900 pedidos/dia sem a Saipos registrar `updated_at`? Vale capturar o diff de um payload antes/depois.
-5. Sweep **1×/dia** basta, ou o caixa previsto precisa de latência menor (ex. 4×/dia, ~5 min de API por dia)?
+5. Sweep **1×/dia** basta, ou o caixa previsto precisa de latência menor (ex. 4×/dia, ~5 min de API por dia)? → **Respondida em 2026-12-13: 2×/dia, intervalo de 6 h entre as marcações (§3.8).**
 6. Mise deve ressuscitar automaticamente quando a origem reaparece (M6) ou sempre pedir confirmação?
 7. Mergear (ou apagar a referência) da spec `2026-07-14-ingestao-fatia-2-design.md`, que só existe na branch `docs/spec-ingestao-fatia-2` do Mise.
